@@ -68,7 +68,8 @@ class QuantizedKVLayer:
         self._qv: QuantizedTensor | None = None
         self._res_k: Tensor | None = None
         self._res_v: Tensor | None = None
-        self._seq_len = 0
+        self._seq_len = 0          # LOGICAL length: tokens processed so far (what positions are counted in)
+        self._n_evicted = 0        # tokens deleted by an eviction policy (0 unless a subclass evicts)
 
         # fixed by the first update
         self._group_size: int | None = None
@@ -81,7 +82,24 @@ class QuantizedKVLayer:
     # ------------------------------------------------------------------ #
     @property
     def seq_len(self) -> int:
+        """Logical length: how many tokens the model has processed.  RoPE positions of the next token."""
         return self._seq_len
+
+    @property
+    def physical_len(self) -> int:
+        """Tokens actually stored (= seq_len unless tokens were evicted)."""
+        return self._seq_len - self._n_evicted
+
+    def mask_sizes(self, query_length: int) -> tuple[int, int]:
+        """
+        ``(kv_length, kv_offset)`` for the attention mask of the next ``query_length`` tokens.
+
+        kv_length is the number of keys ``update`` will return; kv_offset maps physical key slots to
+        logical positions (slot s sits at position s + kv_offset).  With no eviction the offset is 0.
+        With eviction every stored token precedes every new token, so offset = evicted count makes
+        stored tokens visible and keeps the new chunk causal -- see hf_adapter / test_snaphedge_hf.
+        """
+        return self.physical_len + query_length, self._n_evicted
 
     @property
     def quantized_len(self) -> int:
@@ -112,7 +130,7 @@ class QuantizedKVLayer:
         cfg = self.config
         group = d if cfg.group_size is None else cfg.group_size
         for name, grouping in (("key", cfg.key_grouping), ("value", cfg.value_grouping)):
-            if grouping == "token" and group > d:
+            if grouping == "token" and group > d and not cfg.fp16_survivors:
                 raise ValueError(
                     f"{name} group_size={group} exceeds head_dim={d}; a token-grouped "
                     "group spans features, so it cannot be larger than head_dim"
@@ -162,6 +180,8 @@ class QuantizedKVLayer:
                 )
 
     def _flush_count(self, pending_len: int) -> int:
+        if self.config.fp16_survivors:
+            return 0               # nothing is ever quantized: new tokens simply accumulate in FP16
         r = self.config.residual_length
         if r == 0:
             return pending_len
@@ -231,7 +251,7 @@ class QuantizedKVLayer:
             self._res_v = pending_v if owned else pending_v.clone()
 
         self._seq_len += int(key_states.shape[2])
-        assert self.quantized_len + self.residual_len == self._seq_len
+        assert self.quantized_len + self.residual_len == self.physical_len
         return out_k, out_v
 
     @torch.inference_mode()

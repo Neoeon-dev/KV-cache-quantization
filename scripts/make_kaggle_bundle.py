@@ -249,6 +249,24 @@ Only after step 7's estimate says it fits your quota. It is resumable; run it in
         _code(f"""
 !python scripts/run_benchmark.py --preset full --model Qwen/Qwen2.5-3B-Instruct --device cuda --dtype float16 --context-tokens 8192 --out {RES}/3b_full_8k --resume
 """),
+        _md("""
+### C. The SnapHedge / SnapKV hybrid (token eviction + quantization)
+Keeps 10% of the prompt per layer and KV head (SnapKV or SnapHedge-NH-global selection) and stores the survivors FP16, INT4, or INT4 with a 5%
+FP16-protected tier. Two protocols, **kept in separate folders and never pooled**:
+
+* `query_blind` -- the document is compressed first, the question arrives afterwards (the team spec's hard follow-up situation);
+* `query_aware` -- the question is inside the compressed prompt, so the observation window sees it (the team spec's needle tests).
+
+SnapHedge scores every token by attention from **all** queries (computed in chunks, never a stored T x T matrix) so prefill does extra work; look at the
+`score_ms` and `ttft_ms` columns rather than assuming a cost. The `hybrid` preset uses 8192-token documents; check the step-7 time estimate before running it.
+The team's own spec used Qwen2.5-1.5B-Instruct on a T4: swap `--model` to compare like for like.
+"""),
+        _code(f"""
+!python scripts/run_benchmark.py --preset hybrid --model Qwen/Qwen2.5-3B-Instruct --device cuda --dtype float16 --protocol query_blind --out {RES}/3b_hybrid_blind --resume
+"""),
+        _code(f"""
+!python scripts/run_benchmark.py --preset hybrid --model Qwen/Qwen2.5-3B-Instruct --device cuda --dtype float16 --protocol query_aware --out {RES}/3b_hybrid_aware --resume
+"""),
     ]
 
 

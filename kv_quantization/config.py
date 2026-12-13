@@ -42,7 +42,7 @@ from typing import Any, Literal
 
 import torch
 
-__all__ = ["KVQuantConfig", "Grouping", "GROUP_AXIS", "SALIENCY_METHODS", "ATTENTION_METHODS"]
+__all__ = ["KVQuantConfig", "Grouping", "GROUP_AXIS", "SALIENCY_METHODS", "ATTENTION_METHODS", "EVICTIONS"]
 
 Grouping = Literal["channel", "token"]
 SaliencyMethod = Literal["attention_sum", "attention_max", "key_l2", "random"]
@@ -57,6 +57,14 @@ SaliencyMethod = Literal["attention_sum", "attention_max", "key_l2", "random"]
 # which makes "saliency beats random" ambiguous unless the sink is controlled for.
 SinkPolicy = Literal["none", "pin", "exclude"]
 SINK_POLICIES: tuple[str, ...] = ("none", "pin", "exclude")
+
+# Token EVICTION applied after prefill, in front of the quantized storage (per layer, per KV head):
+#   none       keep every token (Phase 1 / Phase 2 behaviour)
+#   snaphedge  SnapHedge-NH-global: last `evict_window` tokens + question / novelty / history parts
+#   snapkv     SnapKV-style: last `evict_window` tokens + question part only (share = 1.0)
+Eviction = Literal["none", "snaphedge", "snapkv"]
+EVICTIONS: tuple[str, ...] = ("none", "snaphedge", "snapkv")
+FP16_BITS = 16      # key_bits = value_bits = 16 with eviction on means: survivors stay FP16 (no quantization)
 
 # How a token's saliency is scored (see saliency.py for the exact definitions):
 #   attention_sum  sum over the observation window of head-averaged attention paid to the token
@@ -105,6 +113,20 @@ class KVQuantConfig:
     seed: int = 0                   # drives the 'random' control only
     sink_policy: SinkPolicy = "none"
     sink_tokens: int = 1            # how many leading tokens ``sink_policy`` applies to
+
+    # Hybrid -- token EVICTION in front of the quantized storage.  "none" disables it entirely.
+    # ``keep_budget`` <= 1 is a fraction of the prompt (count = round(fraction * T)); > 1 is an absolute
+    # token count.  Either way at least ``evict_window + 8`` tokens are kept, as in the team spec.
+    eviction: Eviction = "none"
+    keep_budget: float = 0.1
+    evict_window: int = 32          # last tokens of the prompt, always kept (the observation window)
+    evict_share: float = 0.75       # SnapHedge: share of the free slots for the question part
+    evict_history_share: float = 0.5  # SnapHedge: share of the REST given to the history part
+    evict_lam: float = 0.5          # SnapHedge: neighbour bonus for the history part
+    evict_kernel: int = 7           # max-pool kernel for the question / novelty scores
+    # Diagnostics only: keep the kept token positions on the CPU so experiments can ask which tokens
+    # survived.  NOT part of the cache (attention never uses them) and NOT counted in kv_bytes.
+    debug_positions: bool = False
 
     # ------------------------------------------------------------------ #
     # presets
@@ -194,6 +216,48 @@ class KVQuantConfig:
             sink_tokens=sink_tokens,
         )
 
+    @classmethod
+    def snaphedge(
+        cls,
+        budget: float = 0.1,
+        bits: int = 4,
+        group_size: int = 32,
+        residual_length: int = 64,
+        kind: str = "snaphedge",
+        protected_fraction: float = 0.0,
+        saliency_method: SaliencyMethod = "attention_sum",
+        sink_policy: SinkPolicy = "none",
+        sink_tokens: int = 1,
+        share: float = 0.75,
+        history_share: float = 0.5,
+        lam: float = 0.5,
+        window: int = 32,
+        kernel: int = 7,
+        seed: int = 0,
+        scale_dtype: torch.dtype = torch.float16,
+    ) -> "KVQuantConfig":
+        """
+        Token eviction (SnapHedge-NH-global, or SnapKV with ``kind="snapkv"``) followed by KIVI-style
+        storage of the survivors.  ``bits=16`` keeps the survivors in FP16 (eviction only, no
+        quantization); ``bits`` in {2, 4} quantizes them.  With ``protected_fraction > 0`` a share of
+        the survivors is kept in FP16 on top of the quantized rest (the mixed-precision tier).
+
+        ``residual_length`` defaults to 64 = the team spec's "last 64 tokens stay FP16".
+        """
+        return cls(
+            key_bits=bits, value_bits=bits, group_size=group_size, residual_length=residual_length,
+            key_grouping="channel", value_grouping="token", symmetric=False, scale_dtype=scale_dtype,
+            protected_fraction=protected_fraction, saliency_method=saliency_method, seed=seed,
+            sink_policy=sink_policy, sink_tokens=sink_tokens,
+            eviction=kind, keep_budget=budget, evict_window=window, evict_share=share,
+            evict_history_share=history_share, evict_lam=lam, evict_kernel=kernel,
+        )
+
+    @property
+    def fp16_survivors(self) -> bool:
+        """Eviction without quantization: survivors are stored in full precision."""
+        return self.eviction != "none" and self.key_bits == FP16_BITS and self.value_bits == FP16_BITS
+
     # ------------------------------------------------------------------ #
     # validation
     # ------------------------------------------------------------------ #
@@ -201,6 +265,14 @@ class KVQuantConfig:
         for name, g in (("key_grouping", self.key_grouping), ("value_grouping", self.value_grouping)):
             if g not in GROUP_AXIS:
                 raise ValueError(f"{name} must be 'channel' or 'token', got {g!r}")
+
+        if self.eviction not in EVICTIONS:
+            raise ValueError(f"eviction must be one of {EVICTIONS}, got {self.eviction!r}")
+        if self.eviction != "none":
+            self._validate_eviction()
+        # (without eviction, 16 bits falls through to the ordinary "bits must be one of ..." check below)
+        if self.fp16_survivors:
+            return          # nothing is quantized, so none of the quantizer / grouping checks apply
 
         if self.symmetric:
             if (self.key_bits, self.value_bits) != (8, 8):
@@ -261,12 +333,45 @@ class KVQuantConfig:
                     f"(got residual_length={self.residual_length}, group_size={self.group_size})"
                 )
 
+    def _validate_eviction(self) -> None:
+        if (self.key_bits == FP16_BITS) != (self.value_bits == FP16_BITS):
+            raise ValueError("key_bits and value_bits must both be 16 (FP16 survivors) or both be quantized")
+        if self.fp16_survivors:
+            if self.protected_fraction > 0:
+                raise ValueError("protected_fraction needs quantized survivors: with FP16 survivors everything "
+                                 "kept is already full precision")
+            if self.symmetric:
+                raise ValueError("symmetric does not apply to FP16 survivors")
+        b = self.keep_budget
+        if not (0.0 < b <= 1.0 or (b > 1.0 and float(b).is_integer())):
+            raise ValueError(f"keep_budget must be a fraction in (0, 1] or an integer token count > 1, got {b}")
+        if self.evict_window < 1 or self.evict_kernel < 1:
+            raise ValueError("evict_window and evict_kernel must be >= 1")
+        if not (0.0 <= self.evict_share <= 1.0 and 0.0 <= self.evict_history_share <= 1.0):
+            raise ValueError("evict_share and evict_history_share must be in [0, 1]")
+        if self.evict_lam < 0:
+            raise ValueError("evict_lam must be >= 0")
+        if self.protected_fraction > 0 and self.saliency_method == "attention_max":
+            raise ValueError(
+                "with eviction the protected tier is scored per KV head from the window attention SUM; "
+                "use saliency_method 'attention_sum', 'key_l2' or 'random' (attention_max is not available)"
+            )
+
     # ------------------------------------------------------------------ #
     # introspection
     # ------------------------------------------------------------------ #
     @property
     def name(self) -> str:
-        """Short method label for result tables, e.g. 'int8', 'kivi-int4-g32-r128'."""
+        """Short method label for result tables, e.g. 'int8', 'kivi-int4-g32-r128', 'snaphedge-b10+kivi-int4-g32-r64'."""
+        if self.eviction == "none":
+            return self._storage_name()
+        b = self.keep_budget
+        tag = f"b{b * 100:g}" if b <= 1.0 else f"n{int(b)}"
+        return f"{self.eviction}-{tag}+{self._storage_name()}"
+
+    def _storage_name(self) -> str:
+        if self.fp16_survivors:
+            return "fp16"
         if self.symmetric:
             g = "head" if self.group_size is None else f"g{self.group_size}"
             return f"int8-sym-{g}{self._protection_suffix()}"
@@ -309,4 +414,9 @@ class KVQuantConfig:
             "seed": self.seed,
             "sink_policy": self.sink_policy if self.protected_fraction > 0 else None,
             "sink_tokens": self.sink_tokens if self.sink_policy != "none" else None,
+            "eviction": self.eviction,
+            "keep_budget": self.keep_budget if self.eviction != "none" else None,
+            "evict_window": self.evict_window if self.eviction != "none" else None,
+            "evict_share": (1.0 if self.eviction == "snapkv" else self.evict_share) if self.eviction != "none" else None,
+            "evict_history_share": self.evict_history_share if self.eviction == "snaphedge" else None,
         }

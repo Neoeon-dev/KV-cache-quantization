@@ -41,7 +41,7 @@ from torch import Tensor
 from transformers.modeling_utils import AttentionInterface
 
 from kv_quantization.config import ATTENTION_METHODS
-from kv_quantization.saliency import compute_scores
+from kv_quantization.saliency import compute_scores, snaphedge_scores
 
 __all__ = ["PrefillStats", "SaliencyRecorder", "saliency_scoring", "prefill_document"]
 
@@ -67,13 +67,34 @@ class SaliencyRecorder:
     """Computes window scores for staged layers and delivers them to the cache."""
 
     def __init__(self, cache, method: str, window: int) -> None:
-        if method not in ATTENTION_METHODS:
-            raise ValueError(f"SaliencyRecorder is for {ATTENTION_METHODS}, got {method!r}")
         self.cache = cache
-        self.method = method
+        self.method = method          # used by Phase 2 layers; eviction layers carry their own settings
         self.window = window
+        self.model = None             # set by saliency_scoring(); needed for the RoPE tables
         self.score_seconds = 0.0
         self.layers_scored: list[int] = []
+        self._rope: tuple[int, Tensor, Tensor] | None = None
+
+    def _rope_tables(self, key: Tensor) -> tuple[Tensor, Tensor]:
+        """The model's own RoPE cos/sin for positions 0..T-1, expanded to [H_kv, T, D] (used to undo RoPE)."""
+        t, h = int(key.shape[2]), int(key.shape[1])
+        if self._rope is None or self._rope[0] != t:
+            inner = getattr(self.model, "model", self.model)
+            rot = getattr(inner, "rotary_emb", None)
+            if rot is None:
+                raise RuntimeError("cannot find the model's rotary_emb: SnapHedge's novelty part needs it to undo RoPE")
+            cos, sin = rot(key, torch.arange(t, device=key.device).unsqueeze(0))
+            self._rope = (t, cos[0], sin[0])
+        return self._rope[1].unsqueeze(0).expand(h, -1, -1), self._rope[2].unsqueeze(0).expand(h, -1, -1)
+
+    def _observe_snaphedge(self, engine, query: Tensor, key: Tensor, mask: Tensor | None, scaling: float) -> None:
+        win, tot = snaphedge_scores(
+            query, key, scaling, window=engine.config.evict_window, need_total=engine.needs_total_scores, mask=mask,
+        )
+        cos = sin = None
+        if engine.needs_rope:
+            cos, sin = self._rope_tables(key)
+        engine.receive_snaphedge(win, tot, cos, sin)
 
     def observe(self, layer_idx: int, query: Tensor, key: Tensor, mask: Tensor | None, scaling: float) -> None:
         engine = self.cache.layers[layer_idx].engine
@@ -82,11 +103,16 @@ class SaliencyRecorder:
         _sync(query.device)
         t0 = time.perf_counter()
 
-        w = min(self.window, int(query.shape[2]))
-        q_win = query[:, :, -w:, :]
-        mask_win = None if mask is None else mask[:, :, -w:, : key.shape[2]]
-        scores = compute_scores(self.method, key, q_win, scaling, mask_win)
-        engine.receive_scores(scores)
+        if getattr(engine, "scoring", "window") == "snaphedge":
+            self._observe_snaphedge(engine, query, key, mask, scaling)
+        else:
+            if self.method not in ATTENTION_METHODS:
+                raise ValueError(f"window scoring is for {ATTENTION_METHODS}, got {self.method!r}")
+            w = min(self.window, int(query.shape[2]))
+            q_win = query[:, :, -w:, :]
+            mask_win = None if mask is None else mask[:, :, -w:, : key.shape[2]]
+            scores = compute_scores(self.method, key, q_win, scaling, mask_win)
+            engine.receive_scores(scores)
 
         _sync(query.device)
         self.score_seconds += time.perf_counter() - t0
@@ -103,6 +129,7 @@ def saliency_scoring(model, recorder: SaliencyRecorder):
             "Load the model with attn_implementation='sdpa', or use saliency_method='key_l2'/'random'."
         )
     original = AttentionInterface._global_mapping["sdpa"]
+    recorder.model = model
 
     def wrapper(module, query, key, value, attention_mask, *args, **kwargs):
         scaling = kwargs.get("scaling")
@@ -142,7 +169,7 @@ def prefill_document(
     qc = cache.quant_config
     device = doc_ids.device
     stats = PrefillStats(window=qc.score_window, mode="query_aware" if includes_question else "query_blind")
-    needs_hook = qc.protected_fraction > 0 and qc.saliency_method in ATTENTION_METHODS
+    needs_hook = qc.eviction != "none" or (qc.protected_fraction > 0 and qc.saliency_method in ATTENTION_METHODS)
 
     kwargs = dict(input_ids=doc_ids, cache=cache, use_cache=True, logits_to_keep=1)
     if attention_mask is not None:

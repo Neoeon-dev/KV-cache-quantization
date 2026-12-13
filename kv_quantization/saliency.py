@@ -55,6 +55,8 @@ __all__ = [
     "compute_scores",
     "protected_count",
     "select_protected",
+    "snaphedge_scores",
+    "select_protected_per_head",
 ]
 
 
@@ -248,3 +250,116 @@ def select_protected(
         # stable descending sort: equal scores keep ascending index order
         picked = torch.argsort(s, descending=True, stable=True)[:n_pick] + lo
     return torch.sort(torch.cat([pinned, picked])).values
+
+
+# --------------------------------------------------------------------------- #
+# SnapHedge / SnapKV scoring: per-KV-head attention sums
+# --------------------------------------------------------------------------- #
+@torch.inference_mode()
+def snaphedge_scores(
+    query: Tensor,
+    key: Tensor,
+    scaling: float,
+    window: int = 32,
+    need_total: bool = True,
+    query_chunk: int = 64,
+    mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None]:
+    """
+    The two attention sums SnapHedge-NH-global (and SnapKV) select tokens from, **per KV head**.
+
+        query  [1, H_q, T, D]    post-RoPE queries of the whole prefill
+        key    [1, H_kv, T, D]   post-RoPE keys of the whole prefill
+
+        window_scores[h, j] = attention paid to token j by the LAST ``window`` queries,
+                              summed over those queries and over the ``G = H_q / H_kv``
+                              query heads that share KV head h
+        total_scores[h, j]  = the same sum over ALL T queries (H2O's accumulated attention)
+
+    ``total_scores`` is None when ``need_total`` is False (SnapKV does not use it).
+
+    Never builds a T x T matrix: the all-queries sum is accumulated over ``query_chunk``-row
+    blocks, so transient memory is ``H_q * query_chunk * T * 4`` bytes.  Compute is still
+    O(T^2 * D) per layer -- the same order as the attention itself -- which is the price of the
+    history score (SnapHedge's write-up reports roughly 2x slower prefill).
+
+    Only batch size 1 without a padding mask is supported: eviction keeps a different token set
+    per sequence, so a batch would need one set per row.
+    """
+    b, hq, t, d = query.shape
+    if b != 1:
+        raise ValueError(f"snaphedge_scores supports batch size 1 only (got {b})")
+    hkv = key.shape[1]
+    w = min(window, t)
+    kf = key.float()
+
+    pos_w = torch.arange(t - w, t, device=query.device)
+    m_w = None if mask is None else mask[:, :, t - w : t, :t]
+    win = _window_probs(query[:, :, t - w :], kf, scaling, pos_w, m_w).sum(dim=(2, 3))[0]    # [H_kv, T]
+    if not need_total:
+        return win, None
+
+    total = torch.zeros(hkv, t, dtype=torch.float32, device=query.device)
+    for s0 in range(0, t, query_chunk):
+        e0 = min(s0 + query_chunk, t)
+        m = None if mask is None else mask[:, :, s0:e0, :t]
+        pos = torch.arange(s0, e0, device=query.device)
+        total += _window_probs(query[:, :, s0:e0], kf, scaling, pos, m).sum(dim=(2, 3))[0]
+    return win, total
+
+
+def select_protected_per_head(
+    scores: Tensor | None,
+    positions: Tensor,
+    n_protect: int,
+    method: str,
+    generator: torch.Generator | None = None,
+    pin: int = 0,
+    exclude: int = 0,
+) -> Tensor:
+    """
+    Per-head version of :func:`select_protected`, for caches where each KV head keeps a
+    different token set (token eviction).
+
+        scores     [H, E]  one score per surviving token and head (ignored for ``random``)
+        positions  [H, E]  the ORIGINAL position of each survivor (used by the sink controls)
+
+    Returns ``[H, n_protect]`` int64 indices INTO the E survivors, ascending per head, with the
+    same count for every head (the cache stores one dense tensor).  ``pin=k`` always protects
+    survivors whose original position is ``< k`` (inside the budget); ``exclude=k`` never does.
+    Ties break toward the earlier survivor.
+    """
+    h, e = positions.shape
+    if not 0 <= n_protect <= e:
+        raise ValueError(f"n_protect={n_protect} outside [0, {e}]")
+    if pin and exclude:
+        raise ValueError("pin and exclude are mutually exclusive")
+    dev = positions.device
+    if n_protect == 0:
+        return torch.empty(h, 0, dtype=torch.long, device=dev)
+
+    if method == "random":
+        if generator is None:
+            raise ValueError("method='random' needs a seeded torch.Generator")
+        s = torch.rand(h, e, generator=generator).to(dev)
+    else:
+        if method not in ATTENTION_METHODS and method != "key_l2":
+            raise ValueError(f"unknown saliency method {method!r}")
+        if scores is None:
+            raise ValueError(f"method {method!r} needs scores")
+        if scores.shape != (h, e):
+            raise ValueError(f"scores shape {tuple(scores.shape)} != positions shape {(h, e)}")
+        s = scores.float().clone()
+        if torch.isnan(s).any():
+            raise ValueError("NaN in saliency scores")
+
+    if pin:
+        s = s.masked_fill(positions < pin, float("inf"))
+    if exclude:
+        eligible = (positions >= exclude).sum(dim=1)
+        if int(eligible.min()) < n_protect:
+            raise ValueError(f"cannot protect {n_protect} survivors excluding positions < {exclude}: "
+                             f"a head has only {int(eligible.min())} eligible")
+        s = s.masked_fill(positions < exclude, float("-inf"))
+    idx = torch.argsort(s, dim=1, descending=True, stable=True)[:, :n_protect]
+    return torch.sort(idx, dim=1).values

@@ -69,7 +69,9 @@ class MethodSpec:
     @property
     def needs_hook(self) -> bool:
         c = self.config
-        return c is not None and c.protected_fraction > 0 and c.saliency_method in ATTENTION_METHODS
+        if c is None:
+            return False
+        return c.eviction != "none" or (c.protected_fraction > 0 and c.saliency_method in ATTENTION_METHODS)
 
 
 _METHOD_RE = re.compile(
@@ -89,22 +91,35 @@ _KINDS: dict[str, tuple[str, str]] = {
 }
 
 
-def parse_method(name: str, residual_length: int = 128, score_window: int = 64) -> MethodSpec:
+_EVICT_RE = re.compile(
+    r"^(?P<ev>snaphedge|snapkv)-b(?P<b>\d+(?:\.\d+)?)(?:-(?P<store>fp16|kivi[24].*))?$"
+)
+
+
+def parse_method(name: str, residual_length: int | None = None, score_window: int = 64) -> MethodSpec:
     """
     ``fp`` | ``int8`` | ``kivi{2,4}`` | ``kivi{b}[-g{G}][-p{PCT}-{kind}]``
+    | ``{snaphedge|snapkv}-b{BUDGET%}[-fp16 | -kivi{b}[-g{G}][-p{PCT}-{kind}]]``
 
     Examples: ``kivi4``, ``kivi2-g16``, ``kivi2-p5-attention_sum``, ``kivi4-p2-sinkkey``,
-    ``kivi2-p5-random+sink``.  ``PCT`` is the protected percentage (5 -> 0.05).
+    ``kivi2-p5-random+sink``, ``snaphedge-b10`` (keep 10%, survivors FP16), ``snapkv-b10-kivi4``,
+    ``snaphedge-b10-kivi4-p5-sinkkey`` (SnapHedge eviction, INT4 survivors, 5% of them protected in FP16).
+    ``PCT`` is a percentage (5 -> 0.05).  ``residual_length`` defaults to 128, or 64 for eviction methods
+    (the team spec's "last 64 tokens stay FP16").
     """
     if name == "fp":
         return MethodSpec("fp", None, 16)
     if name == "int8":
         return MethodSpec("int8", KVQuantConfig.int8(), 8)
+    ev = _EVICT_RE.match(name)
+    if ev:
+        return _parse_eviction(name, ev, 64 if residual_length is None else residual_length, score_window)
+    residual_length = 128 if residual_length is None else residual_length
     m = _METHOD_RE.match(name)
     if not m:
         raise ValueError(
-            f"unknown method {name!r}; expected fp | int8 | kivi{{2,4}}[-g<G>][-p<PCT>-<kind>] "
-            f"with kind in {sorted(_KINDS)}"
+            f"unknown method {name!r}; expected fp | int8 | kivi{{2,4}}[-g<G>][-p<PCT>-<kind>] | "
+            f"(snaphedge|snapkv)-b<PCT>[-fp16|-kivi...] with kind in {sorted(_KINDS)}"
         )
     bits, g = int(m["bits"]), int(m["g"] or 32)
     if m["p"] is None:
@@ -122,6 +137,26 @@ def parse_method(name: str, residual_length: int = 128, score_window: int = 64) 
     return MethodSpec(name, cfg, bits)
 
 
+def _parse_eviction(name: str, ev: re.Match, residual_length: int, score_window: int) -> MethodSpec:
+    budget = float(ev["b"]) / 100.0
+    store = ev["store"]
+    common = dict(budget=budget, kind=ev["ev"], residual_length=residual_length)
+    if store in (None, "fp16"):
+        return MethodSpec(name, KVQuantConfig.snaphedge(bits=16, **common), 16)
+    m = _METHOD_RE.match(store)
+    if not m:
+        raise ValueError(f"cannot parse the storage part {store!r} of {name!r}; expected fp16 | kivi{{2,4}}[-g<G>][-p<PCT>-<kind>]")
+    bits, g = int(m["bits"]), int(m["g"] or 32)
+    extra: dict = {}
+    if m["p"] is not None:
+        kind = m["kind"]
+        if kind not in _KINDS:
+            raise ValueError(f"unknown protection kind {kind!r} in {name!r}; choose from {sorted(_KINDS)}")
+        method, policy = _KINDS[kind]
+        extra = dict(protected_fraction=float(m["p"]) / 100.0, saliency_method=method, sink_policy=policy)
+    return MethodSpec(name, KVQuantConfig.snaphedge(bits=bits, group_size=g, **common, **extra), bits)
+
+
 PRESETS: dict[str, dict[str, Any]] = {
     # fits on a CPU in minutes; verifies the plumbing, says nothing about recall at scale
     "smoke": dict(
@@ -133,6 +168,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         methods=["fp", "int8", "kivi4", "kivi2",
                  "kivi4-p5-attention_sum", "kivi4-p5-sinkkey", "kivi4-p5-random",
                  "kivi2-p5-attention_sum", "kivi2-p5-sinkkey", "kivi2-p5-random"],
+        context_tokens=[8192], depths=[0.1, 0.25, 0.5, 0.75, 0.9], seeds=3,
+    ),
+    # the SnapHedge / SnapKV eviction hybrids against the plain quantization baselines (10% budget, team spec)
+    "hybrid": dict(
+        methods=["fp", "kivi4", "snapkv-b10", "snaphedge-b10", "snapkv-b10-kivi4", "snaphedge-b10-kivi4",
+                 "snaphedge-b10-kivi4-p5-sinkkey", "snaphedge-b10-kivi4-p5-attention_sum"],
         context_tokens=[8192], depths=[0.1, 0.25, 0.5, 0.75, 0.9], seeds=3,
     ),
     # the full spec matrix: 8K/16K/32K x 5 depths x 5 seeds x 2%/5% x INT4/INT2 x 3 selectors
@@ -180,10 +221,15 @@ def _cache_bytes(cache) -> int:
 
 
 def row_key(row: dict) -> tuple:
-    return (row["method"], row["context_tokens"], row["needle_depth"], row["seed"])
+    # the protocol is part of the identity: a query-blind and a query-aware run are different experiments
+    return (row["method"], row["context_tokens"], row["needle_depth"], row["seed"], row.get("protocol", "query_blind"))
 
 
-def _base_row(model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, seed: int) -> dict[str, Any]:
+PROTOCOLS = ("query_blind", "query_aware")
+
+
+def _base_row(model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, seed: int,
+              protocol: str = "query_blind") -> dict[str, Any]:
     c = spec.config
     prot = c is not None and c.protected_fraction > 0
     return {
@@ -193,8 +239,10 @@ def _base_row(model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, se
         "protected_fraction": c.protected_fraction if c is not None else 0.0,
         "saliency_method": c.saliency_method if prot else None,
         "sink_policy": c.sink_policy if prot else None,
+        "eviction": c.eviction if c is not None and c.eviction != "none" else None,
+        "keep_budget": c.keep_budget if c is not None and c.eviction != "none" else None,
         "context_tokens": doc_tokens, "needle_depth": depth, "seed": seed,
-        "protocol": "query_blind", "exact_match": None, "kv_bytes": None,
+        "protocol": protocol, "exact_match": None, "kv_bytes": None,
         "peak_allocated_bytes": None, "ttft_ms": None, "decode_ms_per_token": None,
         "status": "ok", "reason": None,
     }
@@ -203,15 +251,25 @@ def _base_row(model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, se
 @torch.inference_mode()
 def run_one(
     model, tokenizer, model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, seed: int,
-    max_new_tokens: int = 12, needle_copies: int = 1, example=None,
+    max_new_tokens: int = 12, needle_copies: int = 1, example=None, protocol: str = "query_blind",
 ) -> dict[str, Any]:
-    """One (method, context, depth, seed) run.  Raises on error; ``run_matrix`` records it."""
+    """
+    One (method, context, depth, seed) run.  Raises on error; ``run_matrix`` records it.
+
+    ``protocol``:
+      query_blind  the DOCUMENT is prefilled and compressed first; the question arrives afterwards.  The
+                   scoring window contains only document text.  (The team spec's "follow-up, Q2" situation.)
+      query_aware  the whole prompt INCLUDING the question is prefilled and compressed together, so the
+                   observation window covers the question.  (The team spec's needle tests.)  Report separately.
+    """
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
     from transformers import DynamicCache
 
     from kv_quantization.hf_adapter import QuantizedHFCache
     from kv_quantization.hf_saliency import prefill_document
 
-    row = _base_row(model_id, spec, doc_tokens, depth, seed)
+    row = _base_row(model_id, spec, doc_tokens, depth, seed, protocol)
     device = next(model.parameters()).device
     cuda = device.type == "cuda"
     mc = model.config.get_text_config(decoder=True)
@@ -221,12 +279,19 @@ def run_one(
     ex = example or fit_document(tokenizer, doc_tokens, depth, seed, needle_copies)
     ids = ex.input_ids.to(device)
     doc, question = ids[:, : ex.question_start], ids[:, ex.question_start:]
-    cfg = None if spec.config is None else dataclasses.replace(spec.config, seed=seed)
+    aware = protocol == "query_aware"
+    # query_aware: compress the whole prompt except its last token (that token's forward yields the first
+    # answer logits, exactly as in a normal prompt); query_blind: compress the document only.
+    pre, tail = (ids[:, :-1], ids[:, -1:]) if aware else (doc, question)
+    evicting = spec.config is not None and spec.config.eviction != "none"
+    cfg = None if spec.config is None else dataclasses.replace(spec.config, seed=seed, debug_positions=evicting)
     cache = DynamicCache() if cfg is None else QuantizedHFCache(model.config, cfg)
 
     hist = doc.shape[1] if cfg is None or not cfg.residual_length else (doc.shape[1] // cfg.residual_length) * cfg.residual_length
+    # with eviction the question is whether the needle SURVIVES, reported separately (needle_kept_fraction)
+    in_residual = bool(cfg is not None and not evicting and ex.needle_start + ex.needle_len > hist)
     row.update(passkey=ex.passkey, total_tokens=int(ids.shape[1]), question_tokens=int(question.shape[1]),
-               needle_start=ex.needle_start, needle_in_residual=bool(cfg is not None and ex.needle_start + ex.needle_len > hist),
+               needle_start=ex.needle_start, needle_in_residual=in_residual,
                device=str(device), dtype=str(next(model.parameters()).dtype).replace("torch.", ""),
                max_new_tokens=max_new_tokens, needle_copies=needle_copies)
 
@@ -241,17 +306,34 @@ def run_one(
     t0 = time.perf_counter()
     stats = None
     if cfg is None:
-        model(input_ids=doc, cache=cache, use_cache=True, logits_to_keep=1)
+        model(input_ids=pre, cache=cache, use_cache=True, logits_to_keep=1)
     else:
-        stats = prefill_document(model, cache, doc)
+        stats = prefill_document(model, cache, pre, includes_question=aware)
     _sync(device)
     prefill_s = time.perf_counter() - t0
     peak_prefill = torch.cuda.max_memory_allocated(device) if cuda else None
     kv_after_prefill = _cache_bytes(cache)
+    kept_after_prefill = None
+    if evicting:
+        kept_after_prefill = int(cache.layers[0].engine.physical_len)
+        # DIAGNOSTIC ONLY, computed after the fact from the debug copy of the kept positions: how much of the
+        # needle sentence survived.  Never used for selection.
+        span = torch.arange(ex.needle_start, ex.needle_start + ex.needle_len)
+        fracs = [torch.isin(span, l.engine.kept_positions).float().mean().item()
+                 for l in cache.layers if l.engine.kept_positions is not None]
+        row["needle_kept_fraction"] = float(statistics.fmean(fracs)) if fracs else None
+        # The per-token average above is a POOR predictor of recall: reading a 5-digit number needs ALL of its
+        # tokens present in the SAME head.  This is the share of (layer, KV head) pairs where the whole needle
+        # sentence survived.  (Measured on Qwen2.5-0.5B: ~75% of tokens kept, yet recall gone, because the
+        # digits were jointly present in too few heads; forcing just the digits back restored it.)
+        joint = [bool(torch.isin(span, l.engine.kept_positions[h]).all())
+                 for l in cache.layers if l.engine.kept_positions is not None
+                 for h in range(l.engine.kept_positions.shape[0])]
+        row["needle_fully_kept_fraction"] = float(statistics.fmean(joint)) if joint else None
 
     # -- question -> first token, timed ---------------------------------------------------------
     t1 = time.perf_counter()
-    logits = model(input_ids=question, cache=cache, use_cache=True, logits_to_keep=1).logits[:, -1]
+    logits = model(input_ids=tail, cache=cache, use_cache=True, logits_to_keep=1).logits[:, -1]
     nxt = logits.argmax(-1, keepdim=True)
     _sync(device)
     question_s = time.perf_counter() - t1
@@ -303,6 +385,9 @@ def run_one(
     if engines and engines[0] is not None:
         row["protected_per_layer"] = getattr(engines[0], "protected_count", 0)
         row["effective_protected_fraction"] = getattr(engines[0], "effective_protected_fraction", 0.0)
+    if evicting:
+        row["kept_tokens_per_head"] = kept_after_prefill
+        row["evicted_fraction"] = 1.0 - kept_after_prefill / int(pre.shape[1])
     return row
 
 
@@ -320,7 +405,7 @@ def run_matrix(
     depths: list[float], seeds: Iterable[int], out_jsonl: Path, max_new_tokens: int = 12,
     needle_copies: int = 1, resume: bool = False, warmup: bool = True, fail_fast: bool = False,
     progress: Callable[[str], None] = print, runner: Callable[..., dict] | None = None,
-    example_factory: Callable[..., Any] | None = None,
+    example_factory: Callable[..., Any] | None = None, protocol: str = "query_blind",
 ) -> list[dict]:
     """
     Run every (context, depth, seed, method).  Rows are appended to ``out_jsonl`` as they
@@ -353,7 +438,8 @@ def run_matrix(
         # to the first measured row.  Smallest context, first seed, middle depth; discarded.
         for spec in methods:
             try:
-                runner(model, tokenizer, model_id, spec, min(contexts), 0.5, seeds[0], max_new_tokens, needle_copies)
+                runner(model, tokenizer, model_id, spec, min(contexts), 0.5, seeds[0], max_new_tokens, needle_copies,
+                       protocol=protocol)
             except Exception as exc:  # noqa: BLE001  (warm-up failures are re-reported by the real rows)
                 progress(f"warm-up failed for {spec.label}: {type(exc).__name__}: {exc}")
             _cleanup(device)
@@ -366,7 +452,7 @@ def run_matrix(
                 example = None
                 for spec in methods:
                     n += 1
-                    base = _base_row(model_id, spec, ctx, depth, seed)
+                    base = _base_row(model_id, spec, ctx, depth, seed, protocol)
                     if row_key(base) in done:
                         continue
                     need = ctx + 24 + max_new_tokens          # document + question + answer
@@ -379,7 +465,7 @@ def run_matrix(
                                 example = example_factory(tokenizer, ctx, depth, seed, needle_copies)
                             t_row = time.perf_counter()
                             row = runner(model, tokenizer, model_id, spec, ctx, depth, seed,
-                                         max_new_tokens, needle_copies, example=example)
+                                         max_new_tokens, needle_copies, example=example, protocol=protocol)
                             # whole-run wall time (prefill + question + decode + bookkeeping): what a
                             # time estimate for the remaining matrix should be extrapolated from
                             row["wall_seconds"] = time.perf_counter() - t_row
@@ -469,18 +555,24 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
             "peak_allocated_bytes_max": (max((r["peak_allocated_bytes"] for r in okm
                                               if r.get("peak_allocated_bytes") is not None), default=None)),
             "needle_in_residual_runs": sum(bool(r.get("needle_in_residual")) for r in okm),
+            "needle_kept_fraction_mean": _mean([r.get("needle_kept_fraction") for r in okm]),
+            "needle_fully_kept_fraction_mean": _mean([r.get("needle_fully_kept_fraction") for r in okm]),
+            "evicted_fraction_mean": _mean([r.get("evicted_fraction") for r in okm]),
         }
         if by_method[m]["n_failed"]:
             warnings.append(f"{m}: {by_method[m]['n_failed']} failed run(s) -- accuracy is over the {len(okm)} ok runs only")
 
     # paired comparison against the FP reference on identical examples
     paired: dict[str, dict] = {}
-    fp = {(r["context_tokens"], r["needle_depth"], r["seed"]): bool(r["exact_match"]) for r in ok if r["method"] == "fp"}
+    def _ex(r):  # an example is identified by protocol too: never pair a blind row with an aware one
+        return (r.get("protocol", "query_blind"), r["context_tokens"], r["needle_depth"], r["seed"])
+
+    fp = {_ex(r): bool(r["exact_match"]) for r in ok if r["method"] == "fp"}
     for m in methods:
         if m == "fp" or not fp:
             continue
         pairs = [(fp[k], bool(r["exact_match"])) for r in ok if r["method"] == m
-                 for k in [(r["context_tokens"], r["needle_depth"], r["seed"])] if k in fp]
+                 for k in [_ex(r)] if k in fp]
         if not pairs:
             continue
         n = len(pairs)
@@ -493,7 +585,7 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
 
     # Timing relative to the FP run on the SAME example.  Contention bursts (a busy CPU, a shared
     # GPU) slow every method on an example together, so ratios cancel what absolute medians cannot.
-    fp_t = {(r["context_tokens"], r["needle_depth"], r["seed"]): r for r in ok if r["method"] == "fp"}
+    fp_t = {_ex(r): r for r in ok if r["method"] == "fp"}
     timing: dict[str, dict] = {}
     for m in methods:
         if m == "fp" or not fp_t:
@@ -502,7 +594,7 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
         for r in ok:
             if r["method"] != m:
                 continue
-            f = fp_t.get((r["context_tokens"], r["needle_depth"], r["seed"]))
+            f = fp_t.get(_ex(r))
             if f is None:
                 continue
             if r["decode_ms_per_token"] and f["decode_ms_per_token"]:
@@ -531,6 +623,10 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
             f"({by_method['fp']['n_correct']}/{by_method['fp']['n_ok']}); comparisons against it are weak "
             "evidence. The spec requires verifying strong FP recall first."
         )
+    protocols = sorted({r.get("protocol", "query_blind") for r in rows})
+    if len(protocols) > 1:
+        warnings.append(f"rows from {len(protocols)} protocols {protocols} are pooled in the per-method tables; "
+                        "report query_blind and query_aware separately (they are different experiments)")
     if "fp" not in by_method:
         warnings.append("no FP reference rows: paired accuracy loss cannot be computed")
     resid = sum(v["needle_in_residual_runs"] for v in by_method.values())
@@ -591,6 +687,17 @@ def _markdown(summary: dict, env: dict | None) -> str:
                  f"{_fmt(loss, '+.1f')} | {_fmt(v['ttft_ms_median'], '.0f')} | {_fmt(tv.get('ttft_ratio_median'), '.2f')} | "
                  f"{_fmt(v['decode_ms_per_token_median'], '.1f')} | {_fmt(tv.get('decode_ratio_median'), '.2f')} | "
                  f"{_fmt(peak, '.0f')} |")
+    ev = {m: v for m, v in summary["by_method"].items() if v.get("evicted_fraction_mean") is not None}
+    if ev:
+        L += ["", "## Eviction diagnostics (needle survival is measured AFTER selection; it never influences it)", "",
+              "| method | tokens evicted | needle tokens kept (average) | needle kept IN FULL, same head | exact match |",
+              "|---|---:|---:|---:|---:|"]
+        for m, v in ev.items():
+            acc = "-" if v["accuracy"] is None else f"{100 * v['accuracy']:.0f}%"
+            full = v.get("needle_fully_kept_fraction_mean")
+            L.append(f"| {m} | {100 * v['evicted_fraction_mean']:.0f}% | {100 * (v['needle_kept_fraction_mean'] or 0):.0f}% | "
+                     f"{'-' if full is None else format(100 * full, '.0f') + '%'} | {acc} |")
+        L += ["", "Recalling a multi-token answer needs ALL its tokens in the same head, so read the 'in full' column, not the average."]
     L += ["", "## Pareto points (measured memory saved vs exact-match accuracy)", "",
           "| method | KV saved % | accuracy | n | on frontier |", "|---|---:|---:|---:|:---:|"]
     for p in sorted(summary["pareto"], key=lambda p: -p["memory_saved_percent"]):

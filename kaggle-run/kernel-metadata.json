@@ -1,0 +1,13 @@
+{
+  "id": "navaneethv9/kv-cache-gpu-smoke",
+  "title": "KV Cache GPU Smoke",
+  "code_file": "run.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

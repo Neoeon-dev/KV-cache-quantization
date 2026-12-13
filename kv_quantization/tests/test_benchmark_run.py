@@ -198,3 +198,108 @@ def test_matrix_end_to_end_with_skip_outputs_and_summary(tok, model, tmp_path) -
     assert s["by_method"]["kivi4"]["memory_saved_percent"] > 50
     assert (tmp_path / "out" / "pareto.csv").exists() and paths["csv"].stat().st_size > 0
     assert any("[" in line for line in log)
+
+
+# --------------------------------------------------------------------------- #
+# eviction hybrids through the runner
+# --------------------------------------------------------------------------- #
+HYBRIDS = ["snaphedge-b30", "snapkv-b30-kivi4", "snaphedge-b30-kivi4", "snaphedge-b30-kivi4-p25-sinkkey",
+           "snaphedge-b30-kivi4-p25-attention_sum"]
+
+
+@pytest.mark.parametrize("name", HYBRIDS)
+def test_hybrid_timed_decode_loop_matches_model_generate_token_for_token(tok, model, name) -> None:
+    spec = parse_method(name)
+    row = run_one(model, tok, "tiny", spec, 256, 0.5, 3, NEW)
+    assert row["status"] == "ok"
+    assert row["generated_token_ids"] == _reference_tokens(model, tok, spec, 256, 0.5, 3), name
+
+
+def test_hybrid_rows_report_eviction_fields_and_a_post_hoc_needle_diagnostic(tok, model) -> None:
+    row = run_one(model, tok, "tiny", parse_method("snaphedge-b30-kivi4"), 256, 0.5, 0, NEW)
+    assert row["eviction"] == "snaphedge" and row["keep_budget"] == pytest.approx(0.30)
+    assert row["needle_in_residual"] is False
+    kept = row["kept_tokens_per_head"]
+    assert 60 <= kept <= 100 and row["evicted_fraction"] == pytest.approx(1 - kept / 256)
+    assert 0.0 <= row["needle_kept_fraction"] <= 1.0
+    assert row["score_ms"] > 0, "the all-queries scoring is a measured part of prefill"
+    json.dumps(row)
+
+
+def test_eviction_saves_more_than_quantization_alone_and_fp16_survivors_sit_in_between(tok, model) -> None:
+    rows = {n: run_one(model, tok, "tiny", parse_method(n), 256, 0.5, 0, NEW)
+            for n in ("fp", "kivi4", "snaphedge-b30", "snaphedge-b30-kivi4")}
+    red = {n: r["kv_reduction_percent"] for n, r in rows.items()}
+    assert red["fp"] == pytest.approx(0.0)
+    assert red["snaphedge-b30-kivi4"] > red["kivi4"] > 0
+    assert red["snaphedge-b30-kivi4"] > red["snaphedge-b30"] > 0
+    assert len({r["fp_reference_bytes"] for r in rows.values()}) == 1, "the reference is the FULL cache for every method"
+
+
+def test_hybrid_matrix_end_to_end(tok, model, tmp_path) -> None:
+    methods = [parse_method(n) for n in ("fp", "kivi4", "snapkv-b30-kivi4", "snaphedge-b30-kivi4-p25-sinkkey")]
+    rows = run_matrix(model, tok, "tiny", methods, [256], [0.5], range(2), tmp_path / "r.jsonl",
+                      max_new_tokens=NEW, progress=lambda s: None)
+    assert [r["status"] for r in rows] == ["ok"] * 8
+    s = summarise(rows)
+    assert s["by_method"]["snapkv-b30-kivi4"]["evicted_fraction_mean"] > 0.5
+    md = write_outputs(rows, tmp_path / "out")["summary_md"].read_text(encoding="utf-8")
+    assert "Eviction diagnostics" in md
+
+
+# --------------------------------------------------------------------------- #
+# the query-aware protocol (question inside the compressed prompt)
+# --------------------------------------------------------------------------- #
+def _reference_tokens_aware(model, tok, spec, doc_tokens, depth, seed):
+    """query_aware reference via generate(): prefill everything but the last prompt token, then generate."""
+    import dataclasses
+
+    ex = fit_document(tok, doc_tokens, depth, seed)
+    ids = ex.input_ids
+    cfg = None if spec.config is None else dataclasses.replace(spec.config, seed=seed)
+    cache = DynamicCache() if cfg is None else QuantizedHFCache(model.config, cfg)
+    with torch.inference_mode():
+        if cfg is None:
+            model(input_ids=ids[:, :-1], cache=cache, use_cache=True, logits_to_keep=1)
+        else:
+            prefill_document(model, cache, ids[:, :-1], includes_question=True)
+        out = model.generate(input_ids=ids, cache=cache, max_new_tokens=NEW, min_new_tokens=NEW,
+                             do_sample=False, pad_token_id=0)
+    gen = out[0, ids.shape[1]:].tolist()
+    return gen[: gen.index(tok.eos_token_id)] if tok.eos_token_id in gen else gen
+
+
+@pytest.mark.parametrize("name", ["fp", "kivi4", "snapkv-b30-kivi4", "snaphedge-b30-kivi4-p25-sinkkey"])
+def test_query_aware_decode_loop_matches_model_generate(tok, model, name) -> None:
+    spec = parse_method(name)
+    row = run_one(model, tok, "tiny", spec, 256, 0.5, 3, NEW, protocol="query_aware")
+    assert row["protocol"] == "query_aware"
+    assert row["generated_token_ids"] == _reference_tokens_aware(model, tok, spec, 256, 0.5, 3), name
+
+
+def test_the_observation_window_sees_the_question_only_under_query_aware(tok, model) -> None:
+    """Same prompt, same method: the compressed prompt differs by exactly the question tokens in the window."""
+    spec = parse_method("snapkv-b30-kivi4")
+    blind = run_one(model, tok, "tiny", spec, 256, 0.5, 0, NEW, protocol="query_blind")
+    aware = run_one(model, tok, "tiny", spec, 256, 0.5, 0, NEW, protocol="query_aware")
+    assert blind["protocol"] == "query_blind" and aware["protocol"] == "query_aware"
+    # the aware prefill is longer by (question tokens - 1); both then answer the same question
+    assert aware["total_tokens"] == blind["total_tokens"]
+    assert aware["fp_reference_bytes"] == blind["fp_reference_bytes"]
+    # The budget is a fraction of what is PREFILLED: the query-aware prefill also contains the question
+    # (266 vs 256 tokens here), so each lands within one group (32) of its OWN 30% target.
+    assert abs(blind["kept_tokens_per_head"] - round(0.30 * 256)) <= 32
+    assert abs(aware["kept_tokens_per_head"] - round(0.30 * 266)) <= 32
+    assert aware["generated_token_ids"] != blind["generated_token_ids"] or aware["needle_kept_fraction"] != blind["needle_kept_fraction"], \
+        "if the window really sees the question, something about the compressed prompt must differ"
+
+
+def test_joint_needle_survival_never_exceeds_the_per_token_average_and_is_reported(tok, model) -> None:
+    """All-tokens-in-one-head can only be rarer than the average token surviving."""
+    for name in ("snapkv-b30-kivi4", "snaphedge-b30-kivi4"):
+        row = run_one(model, tok, "tiny", parse_method(name), 256, 0.5, 0, NEW)
+        avg, full = row["needle_kept_fraction"], row["needle_fully_kept_fraction"]
+        assert 0.0 <= full <= avg <= 1.0, (name, full, avg)
+    # at a 100%-ish budget nothing is evicted, so every head keeps the whole needle
+    row = run_one(model, tok, "tiny", parse_method("snaphedge-b95-kivi4"), 256, 0.5, 0, NEW)
+    assert row["needle_fully_kept_fraction"] == pytest.approx(1.0)

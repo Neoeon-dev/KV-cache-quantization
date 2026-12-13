@@ -226,11 +226,11 @@ class _StubModel:
 
 
 def _stub_runner(log, fail_on=None):
-    def runner(model, tok, model_id, spec, ctx, depth, seed, max_new, copies, example=None):
+    def runner(model, tok, model_id, spec, ctx, depth, seed, max_new, copies, example=None, protocol="query_blind"):
         log.append((spec.label, ctx, depth, seed))
         if fail_on and fail_on(spec.label, ctx, depth, seed):
             raise fail_on.exc
-        return _row(spec.label, ctx, depth, seed, True, reduction=10.0)
+        return _row(spec.label, ctx, depth, seed, True, reduction=10.0, protocol=protocol)
     return runner
 
 
@@ -384,3 +384,116 @@ def test_matrix_records_wall_seconds_for_runs_that_executed_only(tmp_path) -> No
     assert ok and all(isinstance(r["wall_seconds"], float) and r["wall_seconds"] >= 0 for r in ok)
     assert all("wall_seconds" not in r for r in rows if r["status"] != "ok")       # never invented
     assert {r["status"] for r in rows} == {"ok", "failed", "skipped"}
+
+
+# --------------------------------------------------------------------------- #
+# eviction hybrids: names and presets
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "name, kind, budget, bits, frac, method, policy",
+    [
+        ("snaphedge-b10", "snaphedge", 0.10, 16, 0.0, "attention_sum", "none"),
+        ("snaphedge-b10-fp16", "snaphedge", 0.10, 16, 0.0, "attention_sum", "none"),
+        ("snapkv-b20", "snapkv", 0.20, 16, 0.0, "attention_sum", "none"),
+        ("snapkv-b10-kivi4", "snapkv", 0.10, 4, 0.0, "attention_sum", "none"),
+        ("snaphedge-b10-kivi2", "snaphedge", 0.10, 2, 0.0, "attention_sum", "none"),
+        ("snaphedge-b10-kivi4-p5-sinkkey", "snaphedge", 0.10, 4, 0.05, "key_l2", "pin"),
+        ("snaphedge-b10-kivi4-p5-attention_sum", "snaphedge", 0.10, 4, 0.05, "attention_sum", "none"),
+        ("snaphedge-b10-kivi4-p5-random+sink", "snaphedge", 0.10, 4, 0.05, "random", "pin"),
+        ("snaphedge-b7.5-kivi4", "snaphedge", 0.075, 4, 0.0, "attention_sum", "none"),
+    ],
+)
+def test_parse_eviction_methods(name, kind, budget, bits, frac, method, policy) -> None:
+    spec = parse_method(name)
+    c = spec.config
+    assert (c.eviction, c.key_bits, c.value_bits) == (kind, bits, bits) and spec.bits == bits
+    assert c.keep_budget == pytest.approx(budget) and c.protected_fraction == pytest.approx(frac)
+    assert (c.saliency_method, c.sink_policy) == (method, policy)
+    assert spec.needs_hook, "every eviction method needs the attention hook"
+    assert c.residual_length == 64, "team spec: the last 64 tokens stay FP16"
+    assert c.fp16_survivors == (bits == 16)
+
+
+def test_eviction_residual_default_is_64_but_an_explicit_value_wins_and_plain_methods_keep_128() -> None:
+    assert parse_method("snaphedge-b10-kivi4").config.residual_length == 64
+    assert parse_method("snaphedge-b10-kivi4", residual_length=128).config.residual_length == 128
+    assert parse_method("kivi4").config.residual_length == 128
+    assert parse_method("kivi4", residual_length=64).config.residual_length == 64
+
+
+@pytest.mark.parametrize("bad", ["snaphedge-10", "snaphedge-b", "snaphedge-b10-kivi3", "snaphedge-b10-fp16-p5-random",
+                                 "snaphedge-b10-kivi4-p5-bogus", "snaphedge-b10-kivi4-p5-attention_max", "snapkv-b0",
+                                 "snapkv-b10-int8", "hedge-b10"])
+def test_eviction_names_that_make_no_sense_are_rejected(bad) -> None:
+    with pytest.raises(ValueError):
+        parse_method(bad)
+
+
+def test_hybrid_preset_compares_eviction_against_plain_quantization_at_the_team_budget() -> None:
+    p = PRESETS["hybrid"]
+    names = set(p["methods"])
+    assert {"fp", "kivi4", "snapkv-b10-kivi4", "snaphedge-b10-kivi4", "snaphedge-b10"} <= names
+    assert any("-p5-sinkkey" in m for m in names) and any("-p5-attention_sum" in m for m in names)
+    assert all(c % 128 == 0 for c in p["context_tokens"])
+    for m in p["methods"]:
+        parse_method(m)
+
+
+def test_summary_reports_needle_survival_for_eviction_methods_only() -> None:
+    fp = _grid("fp", [1] * 12, 0.0)
+    ev = [dict(r, needle_kept_fraction=0.5, evicted_fraction=0.9) for r in _grid("snaphedge-b10", [1] * 12, 85.0)]
+    s = summarise(fp + ev)
+    assert s["by_method"]["snaphedge-b10"]["needle_kept_fraction_mean"] == pytest.approx(0.5)
+    assert s["by_method"]["snaphedge-b10"]["evicted_fraction_mean"] == pytest.approx(0.9)
+    assert s["by_method"]["fp"]["needle_kept_fraction_mean"] is None
+    md = write_outputs(fp + ev, __import__("pathlib").Path(__import__("tempfile").mkdtemp()))["summary_md"].read_text(encoding="utf-8")
+    assert "Eviction diagnostics" in md and "never influences it" in md
+    assert "Eviction diagnostics" not in write_outputs(fp, __import__("pathlib").Path(__import__("tempfile").mkdtemp()))["summary_md"].read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# protocols are different experiments and must never be mixed
+# --------------------------------------------------------------------------- #
+def test_row_key_includes_the_protocol_so_the_two_never_collide_or_resume_into_each_other(tmp_path) -> None:
+    blind = _row("fp", 100, 0.5, 0, True)
+    aware = dict(blind, protocol="query_aware")
+    assert row_key(blind) != row_key(aware)
+    assert row_key({k: v for k, v in blind.items() if k != "protocol"}) == row_key(dict(blind, protocol="query_blind")), \
+        "rows written before the protocol existed count as query_blind"
+
+    log: list = []
+    _run(tmp_path, log, warmup=False)                                           # a complete query_blind run
+    log2: list = []
+    rows = _run(tmp_path, log2, warmup=False, resume=True, protocol="query_aware")
+    assert len(log2) == 8, "resuming under another protocol must redo everything, not skip the blind rows"
+    assert {r["protocol"] for r in rows} == {"query_blind", "query_aware"}
+
+
+def test_summary_pairs_only_within_a_protocol_and_warns_when_rows_are_pooled() -> None:
+    fp_blind = [_row("fp", 100, 0.5, s, True) for s in range(3)]
+    a_blind = [_row("A", 100, 0.5, s, True) for s in range(3)]
+    fp_aware = [_row("fp", 100, 0.5, s, False, protocol="query_aware") for s in range(3)]     # FP fails here
+    a_aware = [_row("A", 100, 0.5, s, True, protocol="query_aware") for s in range(3)]
+    s = summarise(fp_blind + a_blind + fp_aware + a_aware)
+    assert s["paired_vs_fp"]["A"]["n_paired"] == 6
+    # blind: both right; aware: FP wrong, A right -> loss must be (6 - 6)/6 = 0 only if pairing stayed inside protocols
+    assert s["paired_vs_fp"]["A"]["fp_wrong_method_right"] == 3 and s["paired_vs_fp"]["A"]["fp_right_method_wrong"] == 0
+    assert any("protocols" in w and "separately" in w for w in s["warnings"])
+    assert not any("protocols" in w for w in summarise(fp_blind + a_blind)["warnings"])
+
+
+def test_a_bad_protocol_is_rejected_by_the_runner() -> None:
+    from kv_quantization.benchmark import run_one
+
+    with pytest.raises(ValueError, match="protocol must be one of"):
+        run_one(None, None, "m", parse_method("fp"), 100, 0.5, 0, protocol="blindfolded")
+
+
+def test_eviction_summary_shows_the_joint_survival_column() -> None:
+    fp = _grid("fp", [1] * 12, 0.0)
+    ev = [dict(r, needle_kept_fraction=0.9, needle_fully_kept_fraction=0.2, evicted_fraction=0.8)
+          for r in _grid("snapkv-b20", [0] * 12, 80.0)]
+    s = summarise(fp + ev)
+    assert s["by_method"]["snapkv-b20"]["needle_fully_kept_fraction_mean"] == pytest.approx(0.2)
+    md = write_outputs(fp + ev, __import__("pathlib").Path(__import__("tempfile").mkdtemp()))["summary_md"].read_text(encoding="utf-8")
+    assert "IN FULL, same head" in md and "| 20% |" in md and "ALL its tokens in the same head" in md

@@ -189,12 +189,16 @@ kv_quantization/
   mixed_precision.py   ✅ protected-FP16 + packed low-bit layer (Phase 2)
   hf_saliency.py       ✅ attention hook (captures post-RoPE queries) + document prefill
   benchmark.py         ✅ matrix runner core: timing, resume, Wilson CIs, paired loss, Pareto data
+  snaphedge_nh_global.py  ✅ the team's SnapHedge selection function (vendored, byte-identical, unchanged)
+  snaphedge_layer.py   ✅ eviction + mixed-precision hybrid layer (per-head survivors, no position bytes)
   profiling.py         ⬜ VRAM / latency measurement helpers
   tests/               ✅ test_quantization, test_packing, test_memory, test_cache,
                           test_hf_adapter, test_real_model_smoke (skips if no cached model),
                           test_saliency, test_mixed_precision, test_hf_saliency,
                           test_sink_controls, test_sink_keynorm_baseline,
-                          test_benchmark_core, test_benchmark_run
+                          test_benchmark_core, test_benchmark_run,
+                          test_snaphedge_scoring, test_snaphedge_layer, test_snaphedge_hf (oracle),
+                          test_merge_results, test_kaggle_bundle
 scripts/
   model_kv_profile.py       ✅ KV arithmetic per checkpoint (config download only)
   env_report.py             ✅ record versions / device for reproducibility
@@ -753,6 +757,154 @@ lower bound). Things to know:
 * The tests guard the bundle: the zip is extracted into a clean directory and run with this repository off
   the path, and every script, flag, preset and method name in the notebook is checked against the real CLIs
   (a renamed flag fails the suite, not a GPU session).
+
+## 4g. The SnapHedge hybrid: token eviction + our mixed-precision storage
+
+**Request:** mix the team's `SnapHedge-NH-global` selection (`snaphedge_nh_global.py`, write-up in
+`SnapHedge_NH_global.md`) with this track's quantization. **Result:** one cache in which SnapHedge decides *which
+tokens exist* and our storage decides *how the survivors are held*.
+
+### What each half contributes
+
+| | SnapHedge-NH-global (the team's file) | this track |
+|---|---|---|
+| decides | which tokens to **keep** (per layer, per KV head); the rest are deleted | how kept tokens are **stored**: FP16, packed INT4/INT2, or INT + an FP16-protected tier |
+| budget | `B` tokens, e.g. 10% of the prompt | bytes per token |
+| from the write-up | "optional 4-bit storage on top" (their own KIVI inside `kvbench`) | our KIVI-style per-channel Keys / per-token Values, true bit packing, measured bytes |
+
+We use their selection function **unchanged** (`kv_quantization/snaphedge_nh_global.py` is a byte-identical copy; a test
+fails if it drifts from `snaphedge_nh_global.py`). SnapKV is the same function with `share=1.0` (question part only),
+checked against an independent max-pool + top-k oracle.
+
+### Per-layer pipeline (all inside the prefill forward pass)
+
+```
+cache.update(k, v)         stage the exact K/V, return them (prefill attention stays exact)
+attention hook             window_scores[h,t] = attention from the last 32 queries
+                           total_scores[h,t]  = attention from ALL queries      (summed over the G query heads of KV head h)
+                           (+ the model's own RoPE tables, to undo RoPE for the novelty part)
+snaphedge_nh_global_keep   -> B survivors per KV head: last 32 tokens + question / novelty / history parts
+store the survivors        window (32)            -> FP16 residual
+                           protected tier (opt.)  -> FP16, chosen per head       (Phase 2 idea, among the survivors)
+                           the rest               -> INT4/INT2 stream, per-channel Keys, per-token Values
+                           (bits=16: every survivor stays FP16 = eviction only)
+```
+
+* **No T x T matrix is ever stored.** The all-queries sum is accumulated in query chunks; transient memory is
+  `H_q * chunk * T * 4` bytes. The *compute* is O(T^2 * D) per layer, so prefill does extra work (the write-up reports
+  about 2x); the runner records it as `score_ms` / `ttft_ms`. **Not yet measured on a GPU.**
+* **Per-head sets fit our storage** because quantization never mixes heads: each head's survivors form their own
+  stream, so `[1, H, n, D]` is an ordinary tensor whose slot `j` came from a different original position in each head.
+* **Zero position bytes.** Keys are cached after RoPE, and attention is a softmax over a *set* of keys, so storage
+  order is irrelevant; positions of new tokens come from a counter. (The Phase 2 layer stored `int32` positions;
+  this one stores none. A debug-only CPU copy exists for diagnostics and is not counted.)
+* **Budget alignment, measured.** Per-channel Keys need the packed stream to be whole groups, so the kept count is
+  rounded: within half a group of the request (`plan_eviction`). Tiny budgets are inflated to at least one group.
+  The achieved count is what is reported.
+
+### Positions and the attention mask (the subtle part)
+
+After eviction the cache holds `P` tokens but the model has processed `L > P`. Two different lengths are needed:
+
+* **logical length `L`** -> `get_seq_length()` -> RoPE position and `cache_position` of the next token;
+* **physical length `P`** -> how many keys attention sees.
+
+Transformers v5 builds the causal mask from `get_mask_sizes() = (kv_length, kv_offset)` and `get_query_offset()`;
+slot `s` is treated as position `s + kv_offset`. Every stored token precedes every new token, so `kv_offset = L - P`
+(the evicted count) makes all stored slots visible and keeps a multi-token chunk causal.
+
+**Verified against an oracle that shares no code with the cache or mask logic:** one ordinary forward pass over
+`doc + question + answer` with attention wrapped so that, in each layer and each query head, later tokens may attend
+only to that head's kept document tokens (+ later tokens, causally). The evicted cache, fed the same tokens in chunks
+(`11, 1, 1, ..., 9, 1, 1, ..., 4`: a question, decode steps, a second turn), matches its logits to `2e-4`, for SnapHedge
+and SnapKV; greedy `generate` equals greedy decoding under the oracle. Forcing `kv_offset=0`, or using the physical
+length as the position, makes the oracle test fail (so it can fail).
+
+### Methods and commands
+
+```powershell
+# names:  {snaphedge|snapkv}-b<BUDGET%>[-fp16 | -kivi{2,4}[-g<G>][-p<PCT>-<kind>]]
+#   snaphedge-b10                      keep 10%, survivors FP16 (eviction only)
+#   snapkv-b10-kivi4                   SnapKV selection, INT4 survivors
+#   snaphedge-b10-kivi4                SnapHedge selection, INT4 survivors
+#   snaphedge-b10-kivi4-p5-sinkkey     ... plus 5% of survivors FP16 (pinned sink + large key norm)
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --preset hybrid --protocol query_blind --out results\hybrid_blind
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --preset hybrid --protocol query_aware --out results\hybrid_aware
+```
+
+**Two protocols, never pooled.** `query_blind`: the document is compressed first, the question arrives afterwards (the team
+spec's hard follow-up situation: the observation window holds only document text). `query_aware`: the question is part
+of the compressed prompt, so the window sees it (the team spec's needle tests). Rows record the protocol, resume and
+pairing keep them apart, and the summary warns if they are pooled.
+
+### Limits (stated)
+
+* Batch size 1; the prompt must be prefilled in **one** forward pass (the team's engine uses 512-token chunks; this
+  cannot, because the scores need every query and key together). Selection is fixed at prefill; every layer keeps the same
+  count (one mask serves all layers).
+* `attention_max` is not available for the protected tier under eviction (it needs per-head window maxima).
+* The kept count depends on storage only through group alignment, so FP16 survivors keep slightly fewer tokens than INT ones
+  at the same nominal budget; the runner reports the achieved count.
+* **Not reproduced:** the team's reported numbers (Qwen2.5-1.5B, T4, their own engine and KIVI). This implementation
+  differs (our KIVI, alignment, residual of 32 window tokens + decode, single-pass prefill), so those numbers say nothing
+  about ours and ours say nothing about theirs until run under `test_spec/` on the same prompts.
+* **The team's test suite is not integrated.** `KV Cache extended/test_spec.zip` defines RULER-style needle tasks
+  (passkey, niah_single/multikey/multivalue/multiquery, variable tracking), 120 LongBench questions, and a 60-chat
+  follow-up test, with a chat template, answer prefixes and `kvbench` scorers. This runner still uses its own
+  single-needle passkey prompt. Running the team's prompts through our cache is the natural next step.
+
+### First real-model results (Qwen2.5-0.5B, CPU, 768-token documents; demonstration scale, NOT the benchmark)
+
+Runs: `results/bench_hybrid_blind_qwen0.5b/` and `results/bench_hybrid_aware_qwen0.5b/` (6 prompts per method per protocol:
+depths 0.1/0.5/0.9 x seeds 0/1; 20% budget; FP recovered the passkey 6/6 in both). The two protocols are **separate
+experiments** and are never pooled. Peak GPU memory is `null` (CPU).
+
+| method | KV saved (blind / aware) | exact match, query_blind (n=6) | exact match, query_aware (n=6) |
+|---|---:|---|---|
+| fp | 0% | 6/6 | 6/6 |
+| kivi4 (no eviction) | 66.8% | 6/6 | 6/6 |
+| snapkv-b20-kivi4 | 88.1% / 89.4% | **0/6** [0, 39]% | 4/6 [30, 90]% |
+| snaphedge-b20-kivi4 | 88.1% / 89.4% | **1/6** [3, 56]% | 4/6 [30, 90]% |
+| snaphedge-b20-kivi4 + 5% FP16 (`p5-sinkkey`) | 85.3% / 86.6% | 0/6 | 3/6 [19, 81]% |
+| snaphedge-b20 (survivors FP16, no quantization) | 77.7% / 78.7% | 0/6 | 3/6 [19, 81]% |
+
+Decode cost, as paired ratios against the FP run on the same prompt (CPU, noisy -- the tool raised noise warnings):
+quantization alone costs **1.44-1.50x** per step (dequantize-then-attend), while the evicting INT4 caches cost
+**0.94-1.09x** and FP16 survivors **0.81-0.88x**: attending to ~20% of the keys pays for the dequantization.
+
+**What this does and does not show (n=6, one easy task, a 0.5B model):**
+
+* **The hybrid works as a cache**: 88-89% of the KV saved while keeping the model running correctly (see the oracle
+  below). It also composes with the protected tier (85-87% saved).
+* **At a 20% budget most of the recall is gone**, much more under `query_blind` (0-1 of 6) than `query_aware` (3-4 of 6),
+  which is the direction the SnapKV design predicts (the window can only favour the question if it contains it).
+  Quantization is not the cause: INT4 alone is 6/6, and FP16 survivors (no quantization) also fail.
+* **No evidence either way between SnapKV and SnapHedge here**: 0/6 vs 1/6 and 4/6 vs 4/6, intervals overlap
+  completely. The write-up's claimed SnapHedge advantage is on follow-up questions, with a 1.5B model, 16K-32K prompts and 60
+  chats; this run is not a test of it, and it neither supports nor refutes those numbers.
+* The protected tier did not help here (and cannot be judged at n=6).
+
+#### Is the low recall a bug? Checked on the real checkpoint
+
+The tiny-model oracle cannot rule out a problem specific to this model (14 query heads over 2 KV heads, bf16). So the same
+per-head-mask oracle was run on Qwen2.5-0.5B itself, using the kept sets from an actual run (one prompt, depth 0.5):
+
+| | cache vs oracle | eviction itself (oracle vs full) | passkey-digits log-likelihood (full -0.02) |
+|---|---:|---:|---|
+| FP16 survivors | max logit diff **0.28** (bf16 noise) | 9.6 | oracle -11.64, cache -11.78 |
+| INT4 survivors | 1.47 (the oracle models no quantization), top-1 agreement 100% | 9.8 | oracle -10.94, cache -10.76 |
+
+The cache reproduces the independent implementation, so the loss of recall is the *method's* effect at this budget.
+
+#### Why recall fails although most of the needle survives (diagnostic only; it uses the needle location, so it is not a method)
+
+`needle sentence kept` was 84-94% on average, yet recall was lost. Per-token survival, averaged over layers x KV heads, was only
+**56-79% for each digit token**; a 5-digit number is readable only if *all* its digits are present in the same head, so the
+average is a poor predictor. Forcing back **just the five digit tokens** (in every layer and head) restores the digits'
+log-likelihood from -9.75 (SnapKV) / -11.64 (SnapHedge) to -0.05 / -0.06 (full cache: -0.02). The information is in the
+prompt; the selection drops part of it from the heads that need it. Runs now also report `needle_fully_kept_fraction`
+(the share of layer x head pairs that kept the whole needle sentence), which is the quantity that tracks recall; the runs above
+predate it.
 
 ## 5. Running the tests
 

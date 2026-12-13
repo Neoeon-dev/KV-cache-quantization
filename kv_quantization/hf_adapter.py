@@ -54,6 +54,7 @@ from kv_quantization.config import KVQuantConfig
 from kv_quantization.kivi_cache import QuantizedKVLayer
 from kv_quantization.memory import KVMemoryReport
 from kv_quantization.mixed_precision import MixedPrecisionLayer
+from kv_quantization.snaphedge_layer import SnapHedgeLayer
 
 __all__ = ["HFQuantizedLayer", "QuantizedHFCache"]
 
@@ -67,10 +68,14 @@ class HFQuantizedLayer(CacheLayerMixin):
 
     def __init__(self, config: KVQuantConfig, layer_idx: int = 0) -> None:
         super().__init__()
-        # Phase 2 layer when protection is requested, otherwise the plain Phase 1 engine
-        self.engine: QuantizedKVLayer = (
-            MixedPrecisionLayer(config, layer_idx) if config.protected_fraction > 0 else QuantizedKVLayer(config)
-        )
+        # Hybrid layer when token eviction is requested; Phase 2 layer when only protection is; else Phase 1
+        self.engine: QuantizedKVLayer
+        if config.eviction != "none":
+            self.engine = SnapHedgeLayer(config, layer_idx)
+        elif config.protected_fraction > 0:
+            self.engine = MixedPrecisionLayer(config, layer_idx)
+        else:
+            self.engine = QuantizedKVLayer(config)
 
     # -- protocol ---------------------------------------------------------- #
     def lazy_initialization(self, key_states: Tensor, value_states: Tensor) -> None:
@@ -79,17 +84,21 @@ class HFQuantizedLayer(CacheLayerMixin):
         self.is_initialized = True
 
     def update(self, key_states: Tensor, value_states: Tensor, *args, **kwargs) -> tuple[Tensor, Tensor]:
-        # *args/**kwargs carry cache_position etc.; the engine needs neither because
-        # it never evicts or reorders: positions are implied by arrival order.
+        # *args/**kwargs carry cache_position etc.; the engine needs neither: RoPE is already baked into
+        # the keys, and the logical length it keeps supplies the positions of future tokens.
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
         return self.engine.update(key_states, value_states)
 
     def get_seq_length(self) -> int:
+        # LOGICAL length (tokens processed). The model derives cache_position / RoPE positions of the next
+        # token from this, so it must not shrink when tokens are evicted.
         return self.engine.seq_len
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
-        return self.engine.seq_len + query_length, 0
+        # (keys returned by update, offset mapping stored slots to logical positions); offset is 0 unless
+        # tokens were evicted.  See SnapHedgeLayer / test_snaphedge_hf for the derivation and the oracle.
+        return self.engine.mask_sizes(query_length)
 
     def get_max_length(self) -> int:
         return -1

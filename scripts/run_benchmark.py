@@ -96,8 +96,12 @@ def main() -> int:
     ap.add_argument("--depths", type=float, nargs="+", help="needle depths in [0,1] (override)")
     ap.add_argument("--seeds", type=int, help="number of seeds per cell (override)")
     ap.add_argument("--max-new-tokens", type=int, default=12)
+    ap.add_argument("--protocol", choices=["query_blind", "query_aware"], default="query_blind",
+                    help="query_blind: compress the document, THEN ask (default); query_aware: the question is part "
+                         "of the compressed prompt (the team spec's needle setting). Never pool the two.")
     ap.add_argument("--needle-copies", type=int, default=1, choices=[1, 2])
-    ap.add_argument("--residual-length", type=int, default=128)
+    ap.add_argument("--residual-length", type=int, default=None,
+                    help="FP16 residual window; default 128 (64 for snaphedge/snapkv methods, as in the team spec)")
     ap.add_argument("--score-window", type=int, default=64)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--dtype", choices=["float16", "bfloat16", "float32"], default=None,
@@ -144,7 +148,7 @@ def main() -> int:
 
     env = collect_env()
     env["benchmark"] = {"model": args.model, "dtype": args.dtype, "device": args.device,
-                        "attn_implementation": "sdpa", "protocol": "query_blind"}
+                        "attn_implementation": "sdpa", "protocol": args.protocol}
     (args.out / "run_config.json").write_text(json.dumps(
         {**{k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
          "methods_resolved": [m.label for m in methods], "contexts": contexts, "depths": depths,
@@ -154,7 +158,7 @@ def main() -> int:
 
     rows = run_matrix(
         model, tok, args.model, methods, contexts, depths, range(seeds), jsonl,
-        max_new_tokens=args.max_new_tokens, needle_copies=args.needle_copies,
+        max_new_tokens=args.max_new_tokens, needle_copies=args.needle_copies, protocol=args.protocol,
         resume=args.resume, warmup=not args.no_warmup, fail_fast=args.fail_fast,
     )
     paths = write_outputs(rows, args.out, env)
