@@ -40,7 +40,7 @@ from torch import Tensor
 
 from transformers.modeling_utils import AttentionInterface
 
-from kv_quantization.config import ATTENTION_METHODS
+from kv_quantization.config import ATTENTION_EVICTIONS, ATTENTION_METHODS
 from kv_quantization.saliency import compute_scores, snaphedge_scores
 
 __all__ = ["PrefillStats", "SaliencyRecorder", "saliency_scoring", "prefill_document"]
@@ -169,7 +169,8 @@ def prefill_document(
     qc = cache.quant_config
     device = doc_ids.device
     stats = PrefillStats(window=qc.score_window, mode="query_aware" if includes_question else "query_blind")
-    needs_hook = qc.eviction != "none" or (qc.protected_fraction > 0 and qc.saliency_method in ATTENTION_METHODS)
+    needs_hook = qc.eviction in ATTENTION_EVICTIONS or (
+        qc.protected_fraction > 0 and qc.saliency_method in ATTENTION_METHODS)
 
     kwargs = dict(input_ids=doc_ids, cache=cache, use_cache=True, logits_to_keep=1)
     if attention_mask is not None:

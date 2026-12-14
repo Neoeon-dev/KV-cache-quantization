@@ -1,0 +1,30 @@
+{
+  "suite": "longbench",
+  "shard": 1,
+  "case_ids": [
+    "qasper:0",
+    "qasper:5",
+    "qasper:10",
+    "qasper:15",
+    "multifieldqa_en:0",
+    "multifieldqa_en:5",
+    "multifieldqa_en:10",
+    "multifieldqa_en:15",
+    "hotpotqa:0",
+    "hotpotqa:5",
+    "hotpotqa:10",
+    "hotpotqa:15",
+    "2wikimqa:0",
+    "2wikimqa:5",
+    "2wikimqa:10",
+    "2wikimqa:15",
+    "triviaqa:0",
+    "triviaqa:5",
+    "triviaqa:10",
+    "triviaqa:15",
+    "passage_retrieval_en:0",
+    "passage_retrieval_en:5",
+    "passage_retrieval_en:10",
+    "passage_retrieval_en:15"
+  ]
+}

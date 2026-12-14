@@ -30,16 +30,18 @@ import dataclasses
 import gc
 import json
 import math
+import os
 import re
 import statistics
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import torch
 
-from kv_quantization.config import ATTENTION_METHODS, KVQuantConfig
+from kv_quantization.config import ATTENTION_EVICTIONS, ATTENTION_METHODS, KVQuantConfig
 from kv_quantization.memory import fp16_kv_payload_bytes, storage_bytes
 from kv_quantization.smoke import build_passkey_example, exact_match
 
@@ -71,7 +73,7 @@ class MethodSpec:
         c = self.config
         if c is None:
             return False
-        return c.eviction != "none" or (c.protected_fraction > 0 and c.saliency_method in ATTENTION_METHODS)
+        return c.eviction in ATTENTION_EVICTIONS or (c.protected_fraction > 0 and c.saliency_method in ATTENTION_METHODS)
 
 
 _METHOD_RE = re.compile(
@@ -92,7 +94,7 @@ _KINDS: dict[str, tuple[str, str]] = {
 
 
 _EVICT_RE = re.compile(
-    r"^(?P<ev>snaphedge|snapkv)-b(?P<b>\d+(?:\.\d+)?)(?:-(?P<store>fp16|kivi[24].*))?$"
+    r"^(?P<ev>snaphedge|snapkv|random|randsink|keynorm|sinkkey)-b(?P<b>\d+(?:\.\d+)?)(?:-(?P<store>fp16|kivi[24].*))?$"
 )
 
 
@@ -170,10 +172,16 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "kivi2-p5-attention_sum", "kivi2-p5-sinkkey", "kivi2-p5-random"],
         context_tokens=[8192], depths=[0.1, 0.25, 0.5, 0.75, 0.9], seeds=3,
     ),
-    # the SnapHedge / SnapKV eviction hybrids against the plain quantization baselines (10% budget, team spec)
+    # The merged family at the team's 10% budget, in three groups so each comparison is budget-matched:
+    #   (1) which tokens EXIST: attention-based eviction vs our selectors (random control, key norm, sink + key norm)
+    #   (2) which survivors stay FP16: SnapHedge's attention score vs our selectors, incl. the random control
+    #   (3) eviction without quantization
     "hybrid": dict(
-        methods=["fp", "kivi4", "snapkv-b10", "snaphedge-b10", "snapkv-b10-kivi4", "snaphedge-b10-kivi4",
-                 "snaphedge-b10-kivi4-p5-sinkkey", "snaphedge-b10-kivi4-p5-attention_sum"],
+        methods=["fp", "kivi4",
+                 "snapkv-b10-kivi4", "snaphedge-b10-kivi4",
+                 "random-b10-kivi4", "randsink-b10-kivi4", "keynorm-b10-kivi4", "sinkkey-b10-kivi4",
+                 "snaphedge-b10-kivi4-p5-attention_sum", "snaphedge-b10-kivi4-p5-sinkkey", "snaphedge-b10-kivi4-p5-random",
+                 "snaphedge-b10"],
         context_tokens=[8192], depths=[0.1, 0.25, 0.5, 0.75, 0.9], seeds=3,
     ),
     # the full spec matrix: 8K/16K/32K x 5 depths x 5 seeds x 2%/5% x INT4/INT2 x 3 selectors
@@ -248,6 +256,26 @@ def _base_row(model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, se
     }
 
 
+def needle_survival(span: torch.Tensor, kept_positions: list[torch.Tensor]) -> dict[str, float | None]:
+    """
+    How much of the needle survived eviction, from each layer's ``[H_kv, B]`` kept positions.  DIAGNOSTIC ONLY.
+
+      per_head   mean over (layer, KV head) of the fraction of needle tokens that head kept
+      any_head   mean over layers of the fraction kept by AT LEAST ONE KV head (the union)
+      full       share of (layer, KV head) pairs that kept EVERY needle token
+
+    ``per_head`` is what a head can actually attend to.  ``any_head`` overstates it (for two independent random heads
+    keeping 17% each it reads 32%); it is reported only so older results stay interpretable.
+    """
+    if not kept_positions:
+        return {"per_head": None, "any_head": None, "full": None}
+    per_head = [torch.isin(span, kp[h]).float().mean().item() for kp in kept_positions for h in range(kp.shape[0])]
+    any_head = [torch.isin(span, kp).float().mean().item() for kp in kept_positions]
+    full = [bool(torch.isin(span, kp[h]).all()) for kp in kept_positions for h in range(kp.shape[0])]
+    return {"per_head": float(statistics.fmean(per_head)), "any_head": float(statistics.fmean(any_head)),
+            "full": float(statistics.fmean(full))}
+
+
 @torch.inference_mode()
 def run_one(
     model, tokenizer, model_id: str, spec: MethodSpec, doc_tokens: int, depth: float, seed: int,
@@ -319,17 +347,12 @@ def run_one(
         # DIAGNOSTIC ONLY, computed after the fact from the debug copy of the kept positions: how much of the
         # needle sentence survived.  Never used for selection.
         span = torch.arange(ex.needle_start, ex.needle_start + ex.needle_len)
-        fracs = [torch.isin(span, l.engine.kept_positions).float().mean().item()
-                 for l in cache.layers if l.engine.kept_positions is not None]
-        row["needle_kept_fraction"] = float(statistics.fmean(fracs)) if fracs else None
-        # The per-token average above is a POOR predictor of recall: reading a 5-digit number needs ALL of its
-        # tokens present in the SAME head.  This is the share of (layer, KV head) pairs where the whole needle
-        # sentence survived.  (Measured on Qwen2.5-0.5B: ~75% of tokens kept, yet recall gone, because the
-        # digits were jointly present in too few heads; forcing just the digits back restored it.)
-        joint = [bool(torch.isin(span, l.engine.kept_positions[h]).all())
-                 for l in cache.layers if l.engine.kept_positions is not None
-                 for h in range(l.engine.kept_positions.shape[0])]
-        row["needle_fully_kept_fraction"] = float(statistics.fmean(joint)) if joint else None
+        surv = needle_survival(span, [l.engine.kept_positions for l in cache.layers if l.engine.kept_positions is not None])
+        row["needle_kept_fraction"] = surv["per_head"]
+        row["needle_kept_any_head_fraction"] = surv["any_head"]
+        # Reading a 5-digit number needs ALL its tokens in the SAME head.  This is a better indicator than the per-token
+        # average but NOT sufficient (Qwen2.5-0.5B, query_blind: 61% of heads kept the whole needle, recall still 0/6).
+        row["needle_fully_kept_fraction"] = surv["full"]
 
     # -- question -> first token, timed ---------------------------------------------------------
     t1 = time.perf_counter()
@@ -406,6 +429,7 @@ def run_matrix(
     needle_copies: int = 1, resume: bool = False, warmup: bool = True, fail_fast: bool = False,
     progress: Callable[[str], None] = print, runner: Callable[..., dict] | None = None,
     example_factory: Callable[..., Any] | None = None, protocol: str = "query_blind",
+    session: str | None = None,
 ) -> list[dict]:
     """
     Run every (context, depth, seed, method).  Rows are appended to ``out_jsonl`` as they
@@ -414,6 +438,9 @@ def run_matrix(
     """
     runner = runner or run_one
     example_factory = example_factory or fit_document
+    # One id per invocation.  Timing is only comparable between rows measured in the SAME session (same machine
+    # load, same warm-up), so every row records which invocation produced it; `--resume` starts a new session.
+    session = session or f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     device = next(model.parameters()).device
     max_pos = model.config.get_text_config(decoder=True).max_position_embeddings
     out_jsonl = Path(out_jsonl)
@@ -477,6 +504,7 @@ def run_matrix(
                                    "reason": ("CUDA out of memory" if oom else f"{type(exc).__name__}: {exc}")[:400]}
                         finally:
                             _cleanup(device)
+                    row.setdefault("session", session)
                     rows.append(row)
                     with out_jsonl.open("a", encoding="utf-8") as f:
                         f.write(json.dumps(_jsonable(row)) + "\n")
@@ -556,6 +584,7 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
                                               if r.get("peak_allocated_bytes") is not None), default=None)),
             "needle_in_residual_runs": sum(bool(r.get("needle_in_residual")) for r in okm),
             "needle_kept_fraction_mean": _mean([r.get("needle_kept_fraction") for r in okm]),
+            "needle_kept_any_head_fraction_mean": _mean([r.get("needle_kept_any_head_fraction") for r in okm]),
             "needle_fully_kept_fraction_mean": _mean([r.get("needle_fully_kept_fraction") for r in okm]),
             "evicted_fraction_mean": _mean([r.get("evicted_fraction") for r in okm]),
         }
@@ -585,8 +614,12 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
 
     # Timing relative to the FP run on the SAME example.  Contention bursts (a busy CPU, a shared
     # GPU) slow every method on an example together, so ratios cancel what absolute medians cannot.
-    fp_t = {_ex(r): r for r in ok if r["method"] == "fp"}
+    def _tx(r):  # a timing pair also needs the same session; rows from before sessions existed share None
+        return _ex(r) + (r.get("session"),)
+
+    fp_t = {_tx(r): r for r in ok if r["method"] == "fp"}
     timing: dict[str, dict] = {}
+    cross_session = 0
     for m in methods:
         if m == "fp" or not fp_t:
             continue
@@ -594,8 +627,10 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
         for r in ok:
             if r["method"] != m:
                 continue
-            f = fp_t.get(_ex(r))
+            f = fp_t.get(_tx(r))
             if f is None:
+                if any(_ex(r) == _ex(x) for x in ok if x["method"] == "fp"):
+                    cross_session += 1           # an FP row exists for this example, but from another session
                 continue
             if r["decode_ms_per_token"] and f["decode_ms_per_token"]:
                 dec.append(r["decode_ms_per_token"] / f["decode_ms_per_token"])
@@ -606,6 +641,12 @@ def summarise(rows: list[dict]) -> dict[str, Any]:
             "decode_ratio_median": statistics.median(dec) if dec else None,
             "ttft_ratio_median": statistics.median(ttf) if ttf else None,
         }
+    if cross_session:
+        warnings.append(
+            f"{cross_session} row(s) have an FP reference from a DIFFERENT session (e.g. appended with --resume), so their "
+            "paired timing ratios are omitted: machine load differs between sessions. Re-run `fp` in the same invocation "
+            "to time them."
+        )
     for m in methods:
         d = [r["decode_ms_per_token"] for r in ok if r["method"] == m and r["decode_ms_per_token"]]
         spread = (max(d) / min(d)) if len(d) >= 3 and min(d) > 0 else None
@@ -690,14 +731,15 @@ def _markdown(summary: dict, env: dict | None) -> str:
     ev = {m: v for m, v in summary["by_method"].items() if v.get("evicted_fraction_mean") is not None}
     if ev:
         L += ["", "## Eviction diagnostics (needle survival is measured AFTER selection; it never influences it)", "",
-              "| method | tokens evicted | needle tokens kept (average) | needle kept IN FULL, same head | exact match |",
-              "|---|---:|---:|---:|---:|"]
+              "| method | tokens evicted | needle tokens kept, per head | kept in at least one KV head | needle kept IN FULL, same head | exact match |",
+              "|---|---:|---:|---:|---:|---:|"]
+        pct = lambda x: "-" if x is None else f"{100 * x:.0f}%"
         for m, v in ev.items():
             acc = "-" if v["accuracy"] is None else f"{100 * v['accuracy']:.0f}%"
-            full = v.get("needle_fully_kept_fraction_mean")
-            L.append(f"| {m} | {100 * v['evicted_fraction_mean']:.0f}% | {100 * (v['needle_kept_fraction_mean'] or 0):.0f}% | "
-                     f"{'-' if full is None else format(100 * full, '.0f') + '%'} | {acc} |")
-        L += ["", "Recalling a multi-token answer needs ALL its tokens in the same head, so read the 'in full' column, not the average."]
+            L.append(f"| {m} | {pct(v['evicted_fraction_mean'])} | {pct(v.get('needle_kept_fraction_mean'))} | "
+                     f"{pct(v.get('needle_kept_any_head_fraction_mean'))} | {pct(v.get('needle_fully_kept_fraction_mean'))} | {acc} |")
+        L += ["", "Recalling a multi-token answer needs ALL its tokens in the same head, so the 'in full' column is the more "
+                  "relevant one -- but it is not sufficient: which layers and heads keep the needle matters too."]
     L += ["", "## Pareto points (measured memory saved vs exact-match accuracy)", "",
           "| method | KV saved % | accuracy | n | on frontier |", "|---|---:|---:|---:|:---:|"]
     for p in sorted(summary["pareto"], key=lambda p: -p["memory_saved_percent"]):

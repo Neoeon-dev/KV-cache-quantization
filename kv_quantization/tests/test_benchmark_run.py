@@ -299,7 +299,44 @@ def test_joint_needle_survival_never_exceeds_the_per_token_average_and_is_report
     for name in ("snapkv-b30-kivi4", "snaphedge-b30-kivi4"):
         row = run_one(model, tok, "tiny", parse_method(name), 256, 0.5, 0, NEW)
         avg, full = row["needle_kept_fraction"], row["needle_fully_kept_fraction"]
-        assert 0.0 <= full <= avg <= 1.0, (name, full, avg)
+        union = row["needle_kept_any_head_fraction"]
+        assert 0.0 <= full <= avg <= union <= 1.0, (name, full, avg, union)
     # at a 100%-ish budget nothing is evicted, so every head keeps the whole needle
     row = run_one(model, tok, "tiny", parse_method("snaphedge-b95-kivi4"), 256, 0.5, 0, NEW)
     assert row["needle_fully_kept_fraction"] == pytest.approx(1.0)
+
+
+# --------------------------------------------------------------------------- #
+# our selectors as eviction policies, through the runner
+# --------------------------------------------------------------------------- #
+OURS_RUN = ["random-b30-kivi4", "randsink-b30-kivi4", "keynorm-b30", "sinkkey-b30-kivi4",
+            "sinkkey-b30-kivi4-p25-random", "snaphedge-b30-kivi4-p25-random"]
+
+
+@pytest.mark.parametrize("name", OURS_RUN)
+def test_our_eviction_selectors_decode_loop_matches_model_generate(tok, model, name) -> None:
+    spec = parse_method(name)
+    row = run_one(model, tok, "tiny", spec, 256, 0.5, 3, NEW)
+    assert row["status"] == "ok" and row["eviction"] == spec.config.eviction
+    assert row["generated_token_ids"] == _reference_tokens(model, tok, spec, 256, 0.5, 3), name
+
+
+def test_every_selector_costs_identical_bytes_at_the_same_budget_through_the_runner(tok, model) -> None:
+    kinds = ["snapkv", "snaphedge", "random", "randsink", "keynorm", "sinkkey"]
+    rows = {k: run_one(model, tok, "tiny", parse_method(f"{k}-b30-kivi4"), 256, 0.5, 0, NEW) for k in kinds}
+    assert len({r["kept_tokens_per_head"] for r in rows.values()}) == 1
+    assert len({r["kv_bytes"] for r in rows.values()}) == 1, {k: r["kv_bytes"] for k, r in rows.items()}
+    assert len({r["fp_reference_bytes"] for r in rows.values()}) == 1
+    # and the protected-tier variants, with each score at the same fraction
+    prot = {m: run_one(model, tok, "tiny", parse_method(m), 256, 0.5, 0, NEW)
+            for m in ("snaphedge-b30-kivi4-p25-attention_sum", "snaphedge-b30-kivi4-p25-sinkkey",
+                      "snaphedge-b30-kivi4-p25-random")}
+    assert len({r["kv_bytes"] for r in prot.values()}) == 1, {m: r["kv_bytes"] for m, r in prot.items()}
+
+
+def test_hook_free_selectors_report_no_scoring_cost_and_still_record_needle_survival(tok, model) -> None:
+    for name in ("random-b30-kivi4", "sinkkey-b30-kivi4"):
+        row = run_one(model, tok, "tiny", parse_method(name), 256, 0.5, 0, NEW)
+        assert row["score_ms"] == 0.0, "no attention pass runs for these policies"
+        assert 0.0 <= row["needle_fully_kept_fraction"] <= row["needle_kept_fraction"] <= row["needle_kept_any_head_fraction"] <= 1.0
+    assert run_one(model, tok, "tiny", parse_method("snaphedge-b30-kivi4"), 256, 0.5, 0, NEW)["score_ms"] > 0

@@ -820,10 +820,35 @@ only to that head's kept document tokens (+ later tokens, causally). The evicted
 and SnapKV; greedy `generate` equals greedy decoding under the oracle. Forcing `kv_offset=0`, or using the physical
 length as the position, makes the oracle test fail (so it can fail).
 
+### Our selectors merged into the eviction stage (random, key norm, sink + key norm)
+
+The hybrid has two independent choices, and **our selectors are available in both**:
+
+| stage | choice | options |
+|---|---|---|
+| 1. which tokens **exist** (eviction) | `<policy>-b<budget>` | `snapkv`, `snaphedge` (need the attention hook) and our `random`, `randsink`, `keynorm`, `sinkkey` (no hook) |
+| 2. which survivors stay **FP16** (protected tier) | `-p<pct>-<score>` | `attention_sum`, `key_l2`, `sinkkey`, `random`, `random+sink`, `key_l2+sink` (our hook-free ones only under hook-free eviction) |
+
+| eviction policy | rule (per KV head, outside the 32-token window) | attention hook | role |
+|---|---|---|---|
+| `snapkv` | top pooled attention from the window | yes | team baseline |
+| `snaphedge` | question + novelty + history parts | yes (all-queries pass) | team method |
+| `random` | seeded random survivors, independent per head | no | budget-matched **control** |
+| `randsink` | random, first token always kept | no | control for "is it only the sink?" |
+| `keynorm` | largest key L2 norm | no | cheap baseline |
+| `sinkkey` | first token + largest key norm | no | the hook-free baseline from the sink controls |
+
+Every policy returns the same shape (`[H, B]`, window last) and feeds the **same** protected tier and storage, so at one
+budget they hold the same number of tokens and cost **identical bytes**; tests assert this for all six, with and without the
+protected tier, in the layer and through the runner. Hook-free policies compress the prompt inside plain
+`model.generate(prompt)` (no `prefill_document`); that is the query-aware situation, since the whole prompt is one prefill.
+Each is checked against the explicit per-head-mask oracle in a real model, and the random ones against seeding rules
+(same seed -> same tokens; different per head, layer and seed; independent of the K/V content).
+
 ### Methods and commands
 
 ```powershell
-# names:  {snaphedge|snapkv}-b<BUDGET%>[-fp16 | -kivi{2,4}[-g<G>][-p<PCT>-<kind>]]
+# names:  {snaphedge|snapkv|random|randsink|keynorm|sinkkey}-b<BUDGET%>[-fp16 | -kivi{2,4}[-g<G>][-p<PCT>-<kind>]]
 #   snaphedge-b10                      keep 10%, survivors FP16 (eviction only)
 #   snapkv-b10-kivi4                   SnapKV selection, INT4 survivors
 #   snaphedge-b10-kivi4                SnapHedge selection, INT4 survivors
@@ -898,13 +923,71 @@ The cache reproduces the independent implementation, so the loss of recall is th
 
 #### Why recall fails although most of the needle survives (diagnostic only; it uses the needle location, so it is not a method)
 
-`needle sentence kept` was 84-94% on average, yet recall was lost. Per-token survival, averaged over layers x KV heads, was only
-**56-79% for each digit token**; a 5-digit number is readable only if *all* its digits are present in the same head, so the
-average is a poor predictor. Forcing back **just the five digit tokens** (in every layer and head) restores the digits'
-log-likelihood from -9.75 (SnapKV) / -11.64 (SnapHedge) to -0.05 / -0.06 (full cache: -0.02). The information is in the
-prompt; the selection drops part of it from the heads that need it. Runs now also report `needle_fully_kept_fraction`
-(the share of layer x head pairs that kept the whole needle sentence), which is the quantity that tracks recall; the runs above
-predate it.
+**A correction first.** The runner's first survival diagnostic (`needle sentence kept`, 84-94% for SnapKV/SnapHedge) tested
+membership in the *union* of the two KV heads, so it measured "kept by at least one head". That overstates what any one head can
+use: for two independent random heads that each keep 17% of the tokens it reads 32%. It is now stored as
+`needle_kept_any_head_fraction` (the existing results were relabelled; nothing else about them changed), and
+`needle_kept_fraction` is computed **per head**. A regression test reproduces the 17%-vs-32% illusion with simulated random heads.
+
+Counted per (layer, KV head) -- as the single-prompt diagnostic below did -- each digit token survived in only **56-79%** of
+slots, and a 5-digit number is readable only if *all* its digits are present in the same head. Forcing back **just the five
+digit tokens** (in every layer and head) restores the digits' log-likelihood from -9.75 (SnapKV) / -11.64 (SnapHedge) to
+-0.05 / -0.06 (full cache: -0.02). The information is in the prompt; the selection drops part of it from the heads that need it.
+
+`needle_fully_kept_fraction` (the share of layer x KV-head pairs that kept the whole needle sentence) is a better indicator than
+a per-token average, **but it is not sufficient**: in the runs below, 61% of heads kept the whole needle under `query_blind` and
+recall was still 0/6. Which layers and heads keep the needle matters, not just how many.
+
+### Our selectors merged into the eviction stage: results (same prompts, same budget, same bytes)
+
+Appended to the two result folders above with `--resume` (6 prompts per method per protocol; FP and the earlier methods are the
+same rows). Rows in the same group hold the same number of tokens and cost identical bytes (88.1% saved blind / 89.4% aware with
+INT4 survivors; 85.3% / 86.6% with a 5% FP16 tier; asserted by tests). Qwen2.5-0.5B, CPU, 768-token documents, 20% budget.
+`n/m` = not measured (the first run recorded only the union over heads).
+
+**Stage 1 -- which tokens exist** (INT4 survivors):
+
+| eviction policy | needle kept in >=1 KV head (blind / aware) | kept in full, one head | exact match, query_blind | exact match, query_aware |
+|---|---:|---:|---|---|
+| `snapkv` | 84% / 88% | n/m | 0/6 | **4/6** [30, 90]% |
+| `snaphedge` | 90% / 94% | n/m | 1/6 | **4/6** [30, 90]% |
+| `random` (control) | 32% / 33% | 0% | 0/6 | 0/6 [0, 39]% |
+| `randsink` | 32% / 33% | 0% | 0/6 | 0/6 |
+| `keynorm` | 8% / 8% | 0% | 0/6 | 0/6 |
+| `sinkkey` | 8% / 8% | 0% | 0/6 | 0/6 |
+
+**Stage 2 -- which survivors stay FP16** (SnapHedge eviction; 5% of the survivors FP16, the rest INT4):
+
+| tier selector | kept in full, one head (blind / aware) | exact match, query_blind | exact match, query_aware |
+|---|---:|---|---|
+| none (`snaphedge-b20-kivi4`) | n/m | 1/6 | 4/6 |
+| `sinkkey` | n/m | 0/6 | 3/6 |
+| `random` | 61% / 72% | 0/6 | 4/6 |
+| `random+sink` | 61% / 72% | 0/6 | 4/6 |
+
+**What this shows (n=6 per cell, one easy task, a 0.5B model -- suggestive, not conclusive):**
+
+* **Attention-based eviction keeps the needle; our hook-free selectors do not.** SnapKV/SnapHedge kept it in at least one head
+  84-94% of the time; `random` 32-33% (what chance gives for a 17%-per-head sample), and the key-norm policies only 8%, *below*
+  chance: large-norm keys are not where the passkey sits. In full, in a single head, all four of ours: 0%. Recall follows:
+  4/6 versus 0/6 under `query_aware`, with intervals that only just overlap ([30, 90]% vs [0, 39]%).
+* **So "sink + key norm matches attention scoring" does not carry over from the protected tier to eviction.** That earlier result was
+  about choosing which *survivors* to keep in FP16, where it made little difference; as a rule for deciding what to *delete* it fails.
+  Pinning the sink does not rescue it (`randsink`, `sinkkey` equal their un-pinned versions).
+* **The `random` controls matter in the other direction too:** random eviction (0/6) is the floor the attention-based policies clear, and
+  it keeps the same bytes, so the comparison is not a memory artefact.
+* **Under SnapHedge eviction the tier selector made no visible difference** (3/6-4/6 aware, 0/6 blind for all of none / `sinkkey` /
+  `random` / `random+sink`); at n=6 this cannot separate them. (The `-p5-attention_sum` tier is in the `hybrid` preset but was not
+  run in these real-model demonstrations.)
+* **Timing is not reported for the appended rows.** They were measured in a separate invocation (`--resume`), so their paired
+  decode-time ratios against the earlier FP rows compared different machine loads (an apparent 0.5x "speedup" that was a load
+  artefact). The tool now records a session per row and omits cross-session ratios, with a warning.
+
+## 4h. Sharded LongBench / LoCoMo runs
+
+`kv_quantization/suites/` runs the team's LongBench (120 cases) and LoCoMo (1,986 questions) tests through our caches in five
+shards per suite, resumable, with a strict merge; `notebooks/kv_shards.ipynb` does it on Colab or Kaggle after cloning the
+repo. Usage, resume rules, what is and is not verified: **[SHARDS.md](SHARDS.md)**.
 
 ## 5. Running the tests
 

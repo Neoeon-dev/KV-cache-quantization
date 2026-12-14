@@ -18,3 +18,4 @@ safetensors
 accelerate
 numpy
 pytest>=8
+nltk            # Porter stemmer for the LoCoMo scorer (kv_quantization.suites.locomo)

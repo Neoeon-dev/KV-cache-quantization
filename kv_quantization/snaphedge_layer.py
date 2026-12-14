@@ -52,7 +52,7 @@ import math
 import torch
 from torch import Tensor
 
-from kv_quantization.config import KVQuantConfig
+from kv_quantization.config import ATTENTION_EVICTIONS, KVQuantConfig
 from kv_quantization.kivi_cache import QuantizedKVLayer, _cat
 from kv_quantization.memory import KVMemoryReport
 from kv_quantization.mixed_precision import MixedPrecisionLayer
@@ -118,6 +118,11 @@ class SnapHedgeLayer(MixedPrecisionLayer):
     # what the hook must compute for us
     # ------------------------------------------------------------------ #
     @property
+    def needs_scores(self) -> bool:
+        """SnapHedge / SnapKV need the attention hook; our own selectors (random, keynorm, sinkkey, ...) do not."""
+        return self.config.eviction in ATTENTION_EVICTIONS
+
+    @property
     def needs_total_scores(self) -> bool:
         """SnapHedge's history part needs attention from ALL queries; SnapKV (and share=1) does not."""
         c = self.config
@@ -156,6 +161,8 @@ class SnapHedgeLayer(MixedPrecisionLayer):
             self._resolve_on_first_update(key_states)
             self._staged = (key_states, value_states)      # references; the model holds them alive anyway
             self._seq_len = int(key_states.shape[2])
+            if not self.needs_scores:                      # our selectors need no attention: decide right now
+                self.receive_snaphedge(None, None)
             return key_states, value_states                # prefill attention is exact
         return super().update(key_states, value_states)
 
@@ -167,7 +174,7 @@ class SnapHedgeLayer(MixedPrecisionLayer):
     # ------------------------------------------------------------------ #
     def receive_snaphedge(
         self,
-        window_scores: Tensor,
+        window_scores: Tensor | None,
         total_scores: Tensor | None,
         cos: Tensor | None = None,
         sin: Tensor | None = None,
@@ -182,8 +189,9 @@ class SnapHedgeLayer(MixedPrecisionLayer):
         self._staged = None
         cfg = self.config
         _, h, t, d = k.shape
-        if window_scores.shape != (h, t):
-            raise ValueError(f"window_scores must be [H={h}, T={t}], got {tuple(window_scores.shape)}")
+        if self.needs_scores and (window_scores is None or window_scores.shape != (h, t)):
+            got = None if window_scores is None else tuple(window_scores.shape)
+            raise ValueError(f"window_scores must be [H={h}, T={t}], got {got}")
         if self.needs_total_scores and total_scores is None:
             raise ValueError("this configuration needs total_scores (SnapHedge history part)")
 
@@ -198,12 +206,15 @@ class SnapHedgeLayer(MixedPrecisionLayer):
             return
         b_hist, n_p = plan
 
-        keep = snaphedge_nh_global_keep(
-            k[0], window_scores, total_scores if self.needs_total_scores else None, b_hist + w,
-            positions=None, cos=cos, sin=sin, window=w, kernel=cfg.evict_kernel,
-            share=1.0 if cfg.eviction == "snapkv" else cfg.evict_share,
-            history_share=cfg.evict_history_share, lam=cfg.evict_lam,
-        )
+        if self.needs_scores:
+            keep = snaphedge_nh_global_keep(
+                k[0], window_scores, total_scores if self.needs_total_scores else None, b_hist + w,
+                positions=None, cos=cos, sin=sin, window=w, kernel=cfg.evict_kernel,
+                share=1.0 if cfg.eviction == "snapkv" else cfg.evict_share,
+                history_share=cfg.evict_history_share, lam=cfg.evict_lam,
+            )
+        else:
+            keep = self._select_our_survivors(k, b_hist, w)
         assert keep.shape == (h, b_hist + w), (keep.shape, (h, b_hist + w))
         hist_idx = keep[:, :b_hist]                                   # [H, b_hist] ascending ORIGINAL positions
         gi = hist_idx.unsqueeze(-1).expand(-1, -1, d)
@@ -222,6 +233,26 @@ class SnapHedgeLayer(MixedPrecisionLayer):
         if cfg.debug_positions:
             self.kept_positions = keep.detach().cpu()
         assert self.quantized_len + self.residual_len == self.physical_len
+
+    def _select_our_survivors(self, k: Tensor, b_hist: int, w: int) -> Tensor:
+        """
+        Our own selectors as EVICTION policies: ``[H, b_hist + w]`` ascending positions, the last ``w`` being the
+        window, exactly like ``snaphedge_nh_global_keep``'s output so everything downstream is shared.
+
+            random / randsink   seeded random survivors per head   (randsink: first ``sink_tokens`` always kept)
+            keynorm / sinkkey   largest key L2 norm per head       (sinkkey:  first ``sink_tokens`` always kept)
+        """
+        cfg = self.config
+        h, t = int(k.shape[1]), int(k.shape[2])
+        p = t - w                                                   # candidates: everything before the window
+        positions = torch.arange(p, device=k.device).unsqueeze(0).expand(h, -1)
+        by_norm = cfg.eviction in ("keynorm", "sinkkey")
+        scores = k[0, :, :p].float().norm(dim=-1) if by_norm else None
+        gen = None if by_norm else torch.Generator().manual_seed(cfg.seed * 1_000_003 + self.layer_idx + 7_777_777)
+        pin = cfg.sink_tokens if cfg.eviction in ("randsink", "sinkkey") else 0
+        idx = select_protected_per_head(scores, positions, b_hist, "key_l2" if by_norm else "random", gen, pin=pin)
+        tail = torch.arange(p, t, device=k.device).unsqueeze(0).expand(h, -1)
+        return torch.cat([idx, tail], dim=1)
 
     def _store_quantized(self, kh: Tensor, vh: Tensor, hist_idx: Tensor, window_scores: Tensor, n_p: int) -> None:
         """Split ``[H, b_hist, D]`` survivors into a protected FP16 tier and the packed stream."""
@@ -269,7 +300,7 @@ class SnapHedgeLayer(MixedPrecisionLayer):
             return
         self._staged = (k, v)
         self._hist_len = hist
-        scores = window_scores.mean(dim=0) if cfg.saliency_method == "attention_sum" else None
+        scores = window_scores.mean(dim=0) if (cfg.saliency_method == "attention_sum" and window_scores is not None) else None
         self._finalize(scores)                                        # Phase 2 split, shared across heads
 
     # ------------------------------------------------------------------ #

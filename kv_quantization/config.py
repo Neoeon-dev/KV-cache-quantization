@@ -42,7 +42,8 @@ from typing import Any, Literal
 
 import torch
 
-__all__ = ["KVQuantConfig", "Grouping", "GROUP_AXIS", "SALIENCY_METHODS", "ATTENTION_METHODS", "EVICTIONS"]
+__all__ = ["KVQuantConfig", "Grouping", "GROUP_AXIS", "SALIENCY_METHODS", "ATTENTION_METHODS", "EVICTIONS",
+           "ATTENTION_EVICTIONS", "OUR_EVICTIONS"]
 
 Grouping = Literal["channel", "token"]
 SaliencyMethod = Literal["attention_sum", "attention_max", "key_l2", "random"]
@@ -62,8 +63,17 @@ SINK_POLICIES: tuple[str, ...] = ("none", "pin", "exclude")
 #   none       keep every token (Phase 1 / Phase 2 behaviour)
 #   snaphedge  SnapHedge-NH-global: last `evict_window` tokens + question / novelty / history parts
 #   snapkv     SnapKV-style: last `evict_window` tokens + question part only (share = 1.0)
-Eviction = Literal["none", "snaphedge", "snapkv"]
-EVICTIONS: tuple[str, ...] = ("none", "snaphedge", "snapkv")
+#
+# Our own selectors, usable as eviction policies too (same budget, same storage, so they are exact
+# budget-matched controls for the two above).  None of them needs the attention hook:
+#   random    seeded random survivors, independently per KV head           (the control)
+#   randsink  random survivors with the first `sink_tokens` tokens always kept
+#   keynorm   the largest-L2-norm keys
+#   sinkkey   the first `sink_tokens` tokens + the largest-L2-norm keys     (the hook-free baseline)
+Eviction = Literal["none", "snaphedge", "snapkv", "random", "randsink", "keynorm", "sinkkey"]
+EVICTIONS: tuple[str, ...] = ("none", "snaphedge", "snapkv", "random", "randsink", "keynorm", "sinkkey")
+ATTENTION_EVICTIONS: tuple[str, ...] = ("snaphedge", "snapkv")      # need the attention hook (window / total scores)
+OUR_EVICTIONS: tuple[str, ...] = ("random", "randsink", "keynorm", "sinkkey")
 FP16_BITS = 16      # key_bits = value_bits = 16 with eviction on means: survivors stay FP16 (no quantization)
 
 # How a token's saliency is scored (see saliency.py for the exact definitions):
@@ -351,6 +361,11 @@ class KVQuantConfig:
             raise ValueError("evict_share and evict_history_share must be in [0, 1]")
         if self.evict_lam < 0:
             raise ValueError("evict_lam must be >= 0")
+        if self.protected_fraction > 0 and self.eviction in OUR_EVICTIONS and self.saliency_method in ATTENTION_METHODS:
+            raise ValueError(
+                f"eviction={self.eviction!r} runs without the attention hook, so its protected tier has no attention "
+                "scores to use: choose saliency_method 'key_l2' or 'random' for the protected tier"
+            )
         if self.protected_fraction > 0 and self.saliency_method == "attention_max":
             raise ValueError(
                 "with eviction the protected tier is scored per KV head from the window attention SUM; "

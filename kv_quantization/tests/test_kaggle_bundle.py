@@ -54,7 +54,10 @@ def test_zip_contains_what_a_run_needs_and_nothing_it_should_not(built) -> None:
     for need in ("kv_quantization/__init__.py", "kv_quantization/benchmark.py", "kv_quantization/hf_adapter.py",
                  "kv_quantization/hf_saliency.py", "kv_quantization/mixed_precision.py", "kv_quantization/smoke.py",
                  "scripts/run_benchmark.py", "scripts/merge_results.py", "scripts/env_report.py",
-                 "requirements.txt", "pytest.ini", "kv_quantization/tests/test_cache.py"):
+                 "requirements.txt", "pytest.ini", "kv_quantization/tests/test_cache.py",
+                 "kv_quantization/suites/runner.py", "kv_quantization/suites/manifests/longbench_shard_1.json",
+                 "kv_quantization/suites/manifests/locomo_shard_5.json", "scripts/run_shard.py", "scripts/merge_shards.py",
+                 "notebooks/kv_shards.ipynb"):
         assert need in names, need
     forbidden = {"__pycache__", ".pytest_cache", ".venv", "results", "dist", ".git"}
     for n in names:

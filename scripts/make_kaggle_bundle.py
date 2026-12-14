@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-INCLUDE_DIRS = ["kv_quantization", "scripts"]
+INCLUDE_DIRS = ["kv_quantization", "scripts", "notebooks"]
 INCLUDE_FILES = ["requirements.txt", "pytest.ini"]
 EXCLUDE_PARTS = {"__pycache__", ".pytest_cache", ".venv", "results", "dist", ".git", ".ipynb_checkpoints"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo"}

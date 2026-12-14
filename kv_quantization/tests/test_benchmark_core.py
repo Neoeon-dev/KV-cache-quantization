@@ -497,3 +497,124 @@ def test_eviction_summary_shows_the_joint_survival_column() -> None:
     assert s["by_method"]["snapkv-b20"]["needle_fully_kept_fraction_mean"] == pytest.approx(0.2)
     md = write_outputs(fp + ev, __import__("pathlib").Path(__import__("tempfile").mkdtemp()))["summary_md"].read_text(encoding="utf-8")
     assert "IN FULL, same head" in md and "| 20% |" in md and "ALL its tokens in the same head" in md
+
+
+# --------------------------------------------------------------------------- #
+# our selectors as eviction policies: names and the merged preset
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "name, kind, hook",
+    [
+        ("random-b10-kivi4", "random", False), ("randsink-b10-kivi4", "randsink", False),
+        ("keynorm-b10-kivi4", "keynorm", False), ("sinkkey-b10-kivi4", "sinkkey", False),
+        ("sinkkey-b10", "sinkkey", False), ("random-b20-fp16", "random", False),
+        ("snaphedge-b10-kivi4", "snaphedge", True), ("snapkv-b10-kivi4", "snapkv", True),
+    ],
+)
+def test_parse_our_selectors_as_eviction_policies(name, kind, hook) -> None:
+    spec = parse_method(name)
+    assert spec.config.eviction == kind and spec.needs_hook is hook
+    assert spec.config.residual_length == 64
+
+
+@pytest.mark.parametrize("bad", ["random-b10-kivi4-p5-attention_sum", "sinkkey-b10-kivi4-p5-attention_sum",
+                                 "oracle-b10", "random-10"])
+def test_our_selectors_reject_an_attention_scored_protected_tier_and_unknown_names(bad) -> None:
+    with pytest.raises(ValueError):
+        parse_method(bad)
+
+
+def test_hybrid_preset_pairs_every_attention_method_with_a_budget_matched_control_in_both_stages() -> None:
+    names = set(PRESETS["hybrid"]["methods"])
+    # stage 1 (which tokens exist): attention-based vs our selectors, same budget and storage
+    assert {"snapkv-b10-kivi4", "snaphedge-b10-kivi4", "random-b10-kivi4", "sinkkey-b10-kivi4"} <= names
+    # stage 2 (which survivors stay FP16): attention vs ours, including the random control
+    assert {"snaphedge-b10-kivi4-p5-attention_sum", "snaphedge-b10-kivi4-p5-sinkkey",
+            "snaphedge-b10-kivi4-p5-random"} <= names
+    assert "fp" in names and "kivi4" in names and "snaphedge-b10" in names
+    for m in names:
+        parse_method(m)
+
+
+# --------------------------------------------------------------------------- #
+# timing is only paired within a session (a --resume appends rows measured under different load)
+# --------------------------------------------------------------------------- #
+def test_matrix_stamps_every_executed_row_with_its_session_and_resume_starts_a_new_one(tmp_path) -> None:
+    rows1 = _run(tmp_path, [], warmup=False)
+    s1 = {r["session"] for r in rows1}
+    assert len(s1) == 1 and next(iter(s1))
+    rows2 = _run(tmp_path, [], warmup=False, resume=True, contexts=(100, 200, 300))
+    new = [r for r in rows2 if r["context_tokens"] == 300]
+    old = [r for r in rows2 if r["context_tokens"] != 300]
+    assert {r["session"] for r in old} == s1, "resumed rows keep the session that measured them"
+    assert len({r["session"] for r in new}) == 1 and {r["session"] for r in new}.isdisjoint(s1)
+
+
+def test_timing_is_not_paired_across_sessions_and_the_summary_says_so() -> None:
+    fp = [_timed("fp", 100, 0.5, s, 300, session="A") for s in range(3)]                # a loaded machine
+    same = [_timed("X", 100, 0.5, s, 450, session="A") for s in range(3)]               # same session: ratio 1.5
+    later = [_timed("Y", 100, 0.5, s, 150, session="B") for s in range(3)]              # quiet machine, later session
+    s = summarise(fp + same + later)
+    assert s["timing_vs_fp"]["X"]["decode_ratio_median"] == pytest.approx(1.5)
+    assert s["timing_vs_fp"]["Y"]["n_paired"] == 0 and s["timing_vs_fp"]["Y"]["decode_ratio_median"] is None, \
+        "0.5x would be a load artefact, not a speedup"
+    assert any("DIFFERENT session" in w and "3 row(s)" in w for w in s["warnings"])
+    # accuracy pairing is deterministic and is NOT affected by sessions
+    assert s["paired_vs_fp"]["Y"]["n_paired"] == 3
+
+
+def test_rows_from_before_sessions_existed_still_pair_with_each_other() -> None:
+    fp = [_timed("fp", 100, 0.5, s, 100) for s in range(3)]
+    a = [_timed("A", 100, 0.5, s, 200) for s in range(3)]
+    s = summarise(fp + a)
+    assert s["timing_vs_fp"]["A"]["decode_ratio_median"] == pytest.approx(2.0)
+    assert not any("DIFFERENT session" in w for w in s["warnings"])
+
+
+# --------------------------------------------------------------------------- #
+# needle survival: per head, never the union (regression for a real mistake)
+# --------------------------------------------------------------------------- #
+def test_needle_survival_is_counted_per_head_not_as_the_union_of_the_heads() -> None:
+    from kv_quantization.benchmark import needle_survival
+
+    span = torch.tensor([1, 2, 3, 9])
+    layer = torch.tensor([[0, 1, 2, 7], [2, 3, 4, 8]])          # head 0 keeps {1,2}; head 1 keeps {2,3}
+    r = needle_survival(span, [layer])
+    assert r["per_head"] == pytest.approx(0.5)                   # 2 of 4 in each head
+    assert r["any_head"] == pytest.approx(0.75)                  # {1,2,3} in the union: the number that misled
+    assert r["full"] == 0.0
+    assert r["per_head"] < r["any_head"]
+
+    # independent random heads: the union is ~1-(1-p)^2, far above the per-head rate
+    g = torch.Generator().manual_seed(0)
+    n, keep = 740, 128
+    span = torch.arange(300, 315)
+    layers = [torch.stack([torch.sort(torch.randperm(n, generator=g)[:keep]).values for _ in range(2)]) for _ in range(200)]
+    r = needle_survival(span, layers)
+    p = keep / n
+    assert r["per_head"] == pytest.approx(p, abs=0.01)
+    assert r["any_head"] == pytest.approx(1 - (1 - p) ** 2, abs=0.01) and r["any_head"] > 1.7 * r["per_head"]
+    assert r["full"] == 0.0
+
+
+def test_needle_survival_full_requires_every_token_in_the_same_head() -> None:
+    from kv_quantization.benchmark import needle_survival
+
+    span = torch.tensor([5, 6, 7])
+    layer = torch.tensor([[5, 6, 7, 20], [5, 6, 30, 40]])        # head 0 keeps all three; head 1 loses token 7
+    r = needle_survival(span, [layer, layer])
+    assert r["full"] == pytest.approx(0.5) and r["per_head"] == pytest.approx((1 + 2 / 3) / 2)
+    assert r["any_head"] == pytest.approx(1.0)
+    assert r["full"] <= r["per_head"] <= r["any_head"]
+    assert needle_survival(span, []) == {"per_head": None, "any_head": None, "full": None}
+
+
+def test_summary_and_markdown_keep_the_three_survival_measures_apart() -> None:
+    fp = _grid("fp", [1] * 12, 0.0)
+    ev = [dict(r, needle_kept_fraction=0.30, needle_kept_any_head_fraction=0.50, needle_fully_kept_fraction=0.10,
+               evicted_fraction=0.8) for r in _grid("snapkv-b20", [0] * 12, 80.0)]
+    s = summarise(fp + ev)["by_method"]["snapkv-b20"]
+    assert (s["needle_kept_fraction_mean"], s["needle_kept_any_head_fraction_mean"], s["needle_fully_kept_fraction_mean"]) \
+        == (pytest.approx(0.30), pytest.approx(0.50), pytest.approx(0.10))
+    md = write_outputs(fp + ev, __import__("pathlib").Path(__import__("tempfile").mkdtemp()))["summary_md"].read_text(encoding="utf-8")
+    assert "per head" in md and "at least one KV head" in md and "| 30% | 50% | 10% |" in md
